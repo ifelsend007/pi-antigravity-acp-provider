@@ -22,6 +22,8 @@ afterEach(() => {
 	}
 });
 
+const windowsHost = process.platform === "win32";
+
 describe("external runtime ownership", () => {
 	it("refuses explicit updates before any network request", async () => {
 		const binary = path.join(temporaryDirectory(), "external-agent");
@@ -127,7 +129,7 @@ describe("managed runtime migration", () => {
 });
 
 describe("managed runtime executable permissions", () => {
-	it("repairs the server and local harness after zip extraction", () => {
+	it.skipIf(windowsHost)("repairs the server and local harness after zip extraction", () => {
 		const directory = temporaryDirectory();
 		for (const name of ["agy_acp_server.par", "localharness_external"]) {
 			fs.writeFileSync(path.join(directory, name), name, { mode: 0o644 });

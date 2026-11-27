@@ -28,6 +28,8 @@ const model: Model<"antigravity-acp"> = {
 	maxTokens: 8_192,
 };
 
+const windowsHost = process.platform === "win32";
+
 describe("AntigravityRuntime", () => {
 	it("discovers and runs models on a config-options-only ACP server", async () => {
 		const runtime = new AntigravityRuntime(
@@ -79,7 +81,7 @@ describe("AntigravityRuntime", () => {
 		}
 	});
 
-	it("relays Google login through Pi on a headless host", async () => {
+	it.skipIf(windowsHost)("relays Google login through Pi on a headless host", async () => {
 		const previousMode = process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE;
 		process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE = "manual";
 		const runtime = new AntigravityRuntime(
@@ -113,7 +115,7 @@ describe("AntigravityRuntime", () => {
 		}
 	});
 
-	it("does not prompt when headless login reuses cached authentication", async () => {
+	it.skipIf(windowsHost)("does not prompt when headless login reuses cached authentication", async () => {
 		const previousMode = process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE;
 		process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE = "manual";
 		const runtime = new AntigravityRuntime(
