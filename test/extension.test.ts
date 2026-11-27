@@ -41,6 +41,8 @@ beforeEach(() => {
 	// A developer machine may have a real managed CLI on the dev drive.
 	vi.stubEnv("PI_ANTIGRAVITY_CLI_ROOT", path.join(root, "managed"));
 	vi.spyOn(os, "homedir").mockReturnValue(path.join(root, "home"));
+	// doctor/status 会做一次 registry 更新检查，测试不许真的出网。
+	vi.stubGlobal("fetch", async () => new Response("", { status: 503 }));
 	registry = new Map();
 	loaded = [];
 	connections = [];
@@ -49,6 +51,7 @@ beforeEach(() => {
 afterEach(async () => {
 	for (const { pi, ctx } of loaded.splice(0)) await pi.emit("session_shutdown", { reason: "quit" }, ctx);
 	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
 	vi.unstubAllEnvs();
 	fs.rmSync(root, { recursive: true, force: true });
 });
