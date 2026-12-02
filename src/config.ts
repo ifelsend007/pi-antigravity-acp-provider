@@ -114,6 +114,12 @@ export function saveCliUpdates(mode: RuntimeUpdateMode, file = resolveConfigPath
 	patchConfigFile({ cliUpdates: mode }, file);
 }
 
+/** Persist the built-in workflow switch. `false` is written rather than deleting the
+ * key so the file states the choice instead of relying on the default. */
+export function saveNativeWorkflows(enabled: boolean, file = resolveConfigPath()): void {
+	patchConfigFile({ nativeWorkflows: enabled }, file);
+}
+
 /** `run_workflow` materializes its built-in skill into the session cwd, so it is
  * disabled unless `nativeWorkflows` is explicitly on. Hand-edited like
  * `launchTempRoot`, hence a separate loader instead of a wizard field. */

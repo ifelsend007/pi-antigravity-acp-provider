@@ -20,11 +20,13 @@ import {
 	isToolActivityMode,
 	loadCliUpdates,
 	loadConfig,
+	loadSessionToolFilter,
 	loadTransport,
 	permissionModeLabel,
 	resolveConfigRoot,
 	saveCliLocation,
 	saveCliUpdates,
+	saveNativeWorkflows,
 	savePermissionMode,
 	saveRuntimeUpdateMode,
 	saveToolActivityMode,
@@ -313,10 +315,36 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				ctx.ui.notify(`Antigravity tool activity: ${requested}`, "info");
 				return;
 			}
+			if (command === "workflows" || command.startsWith("workflows ")) {
+				const requested = command.slice("workflows".length).trim().toLowerCase();
+				if (!requested || requested === "status") {
+					const filter = loadSessionToolFilter();
+					const blocked = filter.disabledTools.includes("run_workflow");
+					const lines = [
+						`Antigravity built-in workflows: ${blocked ? "blocked" : "enabled"}`,
+						blocked ? "Enable: /antigravity-acp workflows on" : "Disable: /antigravity-acp workflows off",
+					];
+					const extra = filter.disabledTools.filter((name) => name !== "run_workflow");
+					if (extra.length > 0) lines.push(`Also blocked by config: ${extra.join(", ")}`);
+					if (filter.enabledTools) lines.push(`Allow list: ${filter.enabledTools.join(", ")}`);
+					ctx.ui.notify(lines.join("\n"), "info");
+					return;
+				}
+				if (requested !== "on" && requested !== "off") {
+					ctx.ui.notify("Usage: /antigravity-acp workflows [on|off]", "warning");
+					return;
+				}
+				saveNativeWorkflows(requested === "on");
+				ctx.ui.notify(
+					`Antigravity built-in workflows: ${requested === "on" ? "enabled" : "blocked"} (next new session)`,
+					"info",
+				);
+				return;
+			}
 			const verbose = command === "doctor --verbose";
 			if (command !== "doctor" && command !== "status" && !verbose) {
 				ctx.ui.notify(
-					"Usage: /antigravity-acp [setup|doctor|status|models|quota|update|updates|cli|logout|account|qualify|permissions|tool-activity]",
+					"Usage: /antigravity-acp [setup|doctor|status|models|quota|update|updates|cli|logout|account|qualify|permissions|tool-activity|workflows]",
 					"warning",
 				);
 				return;

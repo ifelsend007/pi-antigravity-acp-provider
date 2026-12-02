@@ -199,6 +199,37 @@ describe("extension entry point", () => {
 		expect(ctx.ui.notify.mock.calls.at(-1)![0]).toContain("Tool activity mode: full");
 	});
 
+	it("toggles Antigravity's built-in workflows without touching the status panel", async () => {
+		const { pi, ctx } = await load("parent");
+		const { loadSessionToolFilter } = await import("../src/config.js");
+		const command = pi.commands.get("antigravity-acp")!;
+
+		expect(loadSessionToolFilter().disabledTools).toEqual(["run_workflow"]);
+
+		await command.handler("workflows", ctx as never);
+		expect(ctx.ui.notify.mock.calls.at(-1)![0]).toContain("blocked");
+		expect(ctx.ui.notify.mock.calls.at(-1)![0]).toContain("workflows on");
+
+		await command.handler("workflows on", ctx as never);
+		expect(loadSessionToolFilter().disabledTools).toEqual([]);
+		expect(ctx.ui.notify.mock.calls.at(-1)![0]).toContain("enabled");
+
+		await command.handler("workflows", ctx as never);
+		expect(ctx.ui.notify.mock.calls.at(-1)![0]).toContain("Disable: /antigravity-acp workflows off");
+
+		await command.handler("workflows off", ctx as never);
+		expect(loadSessionToolFilter().disabledTools).toEqual(["run_workflow"]);
+
+		await command.handler("workflows bogus", ctx as never);
+		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual([
+			"Usage: /antigravity-acp workflows [on|off]",
+			"warning",
+		]);
+
+		await command.handler("status", ctx as never);
+		expect(ctx.ui.notify.mock.calls.at(-1)![0]).not.toMatch(/workflow/iu);
+	});
+
 	it("preserves existing updates and permissions subcommand behavior alongside tool-activity", async () => {
 		const { pi, ctx } = await load("parent");
 		const { loadConfig } = await import("../src/config.js");
