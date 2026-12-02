@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { FALLBACK_MODELS, projectModels, resolveAcpModelId, restoreModels, splitEffortSuffix } from "../src/models.js";
+import { FALLBACK_MODELS, modelForAcpStream, projectModels, resolveAcpModelId, restoreModels, splitEffortSuffix } from "../src/models.js";
 import { createAntigravityProvider } from "../src/provider.js";
 
 describe("projectModels", () => {
@@ -170,5 +170,77 @@ describe("restoreModels", () => {
 			{ ...carbon, name: "duplicate" },
 		]);
 		expect(restored).toEqual([carbon]);
+	});
+});
+
+const catalogModel = (id: string, map: Record<string, string>) =>
+	restoreModels([{ provider: "antigravity-acp", api: "antigravity-acp", id, name: id, reasoning: true, thinkingLevelMap: map }])[0]!;
+
+describe("ACID family guard", () => {
+	it.each([
+		{
+			name: "refuses to send a Carbon tier for a Neon base model",
+			model: catalogModel("gemini-4-neon", { low: "gemini-4-carbon-low", medium: "gemini-4-carbon-medium" }),
+			level: "low",
+			expected: "gemini-4-neon",
+		},
+		{
+			name: "skips a foreign family but still uses one of its own",
+			model: catalogModel("gemini-4-argon", { low: "gemini-4-carbon-low", high: "gemini-4-argon-high" }),
+			level: "low",
+			expected: "gemini-4-argon-high",
+		},
+		{
+			name: "leaves ids outside the Gemini 4 naming alone",
+			model: catalogModel("claude-opus-5-5", { low: "claude-opus-5-5-low" }),
+			level: "low",
+			expected: "claude-opus-5-5-low",
+		},
+	] as const)("$name", ({ model, level, expected }) => {
+		expect(resolveAcpModelId(model, level)).toBe(expected);
+	});
+});
+
+describe("modelForAcpStream", () => {
+	const stored = () => restoreModels([
+		{
+			provider: "antigravity-acp",
+			api: "antigravity-acp",
+			id: "gemini-4-argon",
+			name: "Gemini 4 Argon",
+			reasoning: true,
+			thinkingLevelMap: { low: "gemini-4-argon-thinking-low", medium: "gemini-4-argon-thinking-medium" },
+		},
+	]);
+	const guess = () => FALLBACK_MODELS.find((model) => model.id === "gemini-4-argon")!;
+
+	it("borrows the advertised tiers when the Pi model carries guessed ids", () => {
+		const adapted = modelForAcpStream(guess(), stored());
+		expect(adapted.thinkingLevelMap?.low).toBe("gemini-4-argon-thinking-low");
+		expect(resolveAcpModelId(adapted, "low")).toBe("gemini-4-argon-thinking-low");
+	});
+
+	it("keeps tiers the catalog advertises as models of their own", () => {
+		const model = catalogModel("gemini-4-argon", { medium: "gemini-4-argon-medium" });
+		const catalog = [catalogModel("gemini-4-argon-medium", { low: "gemini-4-argon-medium-low" })];
+		expect(modelForAcpStream(model, catalog)).toBe(model);
+	});
+
+	it("leaves a model without reasoning alone", () => {
+		const fixed = restoreModels([{ provider: "antigravity-acp", api: "antigravity-acp", id: "gemini-4-argon", name: "Gemini 4 Argon", reasoning: false }])[0]!;
+		expect(modelForAcpStream(fixed, stored())).toBe(fixed);
+	});
+
+	it("leaves the Pi model alone when the catalog never advertised it", () => {
+		const model = guess();
+		expect(modelForAcpStream(model, [])).toBe(model);
+	});
+});
+
+describe("fallback catalog", () => {
+	it("offers Neon offline at zero rates instead of guessing a price", () => {
+		const neon = FALLBACK_MODELS.find((model) => model.id === "gemini-4-neon");
+		expect(neon).toMatchObject({ reasoning: true, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
+		expect(neon?.thinkingLevelMap?.high).toBe("gemini-4-neon-high");
 	});
 });

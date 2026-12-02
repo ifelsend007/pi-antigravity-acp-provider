@@ -80,6 +80,11 @@ export const FALLBACK_MODELS: readonly Model<typeof API_ID>[] = [
 		medium: "gemini-4-argon-medium",
 		high: "gemini-4-argon-high",
 	}),
+	reasoningModel("gemini-4-neon", "Gemini 4 Neon", {
+		low: "gemini-4-neon-low",
+		medium: "gemini-4-neon-medium",
+		high: "gemini-4-neon-high",
+	}),
 	reasoningModel("gemini-4-carbon", "Gemini 4 Carbon", {
 		low: "gemini-4-carbon-low",
 		medium: "gemini-4-carbon-medium",
@@ -203,6 +208,7 @@ export function resolveAcpModelId(
 ): string {
 	const map = model.thinkingLevelMap;
 	if (!model.reasoning || !map) return model.id;
+	const base = splitEffortSuffix(model.id)?.base ?? model.id;
 	const preferred: Effort =
 		reasoning === "minimal" || reasoning === "low"
 			? "low"
@@ -221,9 +227,33 @@ export function resolveAcpModelId(
 					: ["medium", "high", "low"];
 	for (const effort of order) {
 		const value = map[effort];
-		if (typeof value === "string" && value) return value;
+		if (typeof value === "string" && value && matchesAcpFamily(base, value)) return value;
 	}
 	return model.id;
+}
+
+/** Antigravity only guarantees the family within `gemini-4-*`; a stale
+ * `thinkingLevelMap` must not send another family's tier. */
+function matchesAcpFamily(base: string, value: string): boolean {
+	if (!base.startsWith("gemini-4-")) return true;
+	return (splitEffortSuffix(value)?.base ?? value).startsWith(base);
+}
+
+/** The Pi model may be an offline fallback whose tiers were guessed. Once the
+ * catalog is known, borrow its tiers so the request names an id Antigravity
+ * actually advertises. */
+export function modelForAcpStream(
+	model: Model<typeof API_ID>,
+	catalog: readonly Model<typeof API_ID>[],
+): Model<typeof API_ID> {
+	const map = model.thinkingLevelMap;
+	if (!model.reasoning || !map) return model;
+	const advertised = new Set(catalog.map((entry) => entry.id));
+	const sent = Object.values(map).filter((value): value is string => typeof value === "string");
+	if (sent.length === 0 || sent.every((value) => advertised.has(value))) return model;
+	const match = catalog.find((entry) => entry.id === model.id && entry.reasoning === true);
+	if (!match?.thinkingLevelMap) return model;
+	return { ...model, reasoning: true, thinkingLevelMap: match.thinkingLevelMap };
 }
 
 function reasoningModel(
