@@ -33,6 +33,14 @@ export function resolveConfigPath(): string {
 	return path.join(resolveConfigRoot(), "config.json");
 }
 
+/** agy writes its skills/ and system/ files into the cwd of every session. Sessions
+ * that only read models, quota or auth use this folder instead of the workspace. */
+export function resolveUtilityCwd(): string {
+	const directory = path.join(resolveConfigRoot(), "utility-cwd");
+	fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+	return directory;
+}
+
 export function resolveDefaultPiConfigPath(): string {
 	return path.join(os.homedir(), ".pi", "agent", "antigravity-acp-provider", "config.json");
 }
