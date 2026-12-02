@@ -15,6 +15,7 @@ import {
 } from "@agentclientprotocol/sdk/unstable";
 
 import { PACKAGE_VERSION } from "../constants.js";
+import { loadSessionToolFilter, type SessionToolFilter } from "../config.js";
 import { boundedNdjsonStream } from "./bounded-stream.js";
 import { abortError, AntigravityAcpError, redact } from "./errors.js";
 import { AntigravityProcess, type AntigravityProcessOptions } from "./process.js";
@@ -38,6 +39,8 @@ export interface AntigravityConnectionHandlers {
 
 export interface AntigravityConnectionOptions extends AntigravityProcessOptions {
 	handlers?: AntigravityConnectionHandlers;
+	/** Overrides the config file's built-in tool filter. */
+	toolFilter?: SessionToolFilter;
 	initializeTimeoutMs?: number;
 	operationTimeoutMs?: number;
 	/** No inbound progress while the model is idle (default 10 minutes). */
@@ -51,6 +54,7 @@ export class AntigravityAcpConnection {
 	readonly process: AntigravityProcess;
 	readonly initialized: Promise<InitializeResponse>;
 	private readonly connection: ClientConnection;
+	private readonly sessionToolMetadata: { antigravity: SessionToolFilter };
 	private readonly operationTimeoutMs: number;
 	private readonly promptIdleTimeoutMs: number;
 	private readonly promptWorkIdleTimeoutMs: number;
@@ -64,6 +68,7 @@ export class AntigravityAcpConnection {
 
 	constructor(options: AntigravityConnectionOptions) {
 		this.handlers = options.handlers ?? {};
+		this.sessionToolMetadata = { antigravity: options.toolFilter ?? loadSessionToolFilter() };
 		this.operationTimeoutMs = options.operationTimeoutMs ?? DEFAULT_OPERATION_TIMEOUT_MS;
 		this.promptIdleTimeoutMs = options.promptIdleTimeoutMs ?? 10 * 60_000;
 		this.promptWorkIdleTimeoutMs = options.promptWorkIdleTimeoutMs ?? 60 * 60_000;
@@ -182,7 +187,7 @@ export class AntigravityAcpConnection {
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers }),
+				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers, _meta: this.sessionToolMetadata }),
 				this.operationTimeoutMs,
 				"session/new",
 			),
@@ -205,7 +210,7 @@ export class AntigravityAcpConnection {
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers }),
+				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata }),
 				this.operationTimeoutMs,
 				"session/load",
 			),
@@ -223,7 +228,7 @@ export class AntigravityAcpConnection {
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers }),
+				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata }),
 				this.operationTimeoutMs,
 				"session/resume",
 			),

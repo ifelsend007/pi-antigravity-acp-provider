@@ -15,6 +15,13 @@ export interface AntigravityAcpConfig {
 	toolActivity: ToolActivityMode;
 }
 
+/** Antigravity's built-in tools, negotiated per session through `session/new`'s
+ * `_meta`. `enabledTools` absent means "every tool the runtime advertises". */
+export interface SessionToolFilter {
+	enabledTools?: string[];
+	disabledTools: string[];
+}
+
 export function resolvePiAgentDir(): string {
 	const custom = process.env.PI_CODING_AGENT_DIR?.trim();
 	if (custom) {
@@ -105,6 +112,25 @@ export function loadCliUpdates(file = resolveConfigPath()): RuntimeUpdateMode {
 
 export function saveCliUpdates(mode: RuntimeUpdateMode, file = resolveConfigPath()): void {
 	patchConfigFile({ cliUpdates: mode }, file);
+}
+
+/** `run_workflow` materializes its built-in skill into the session cwd, so it is
+ * disabled unless `nativeWorkflows` is explicitly on. Hand-edited like
+ * `launchTempRoot`, hence a separate loader instead of a wizard field. */
+export function loadSessionToolFilter(file = resolveConfigPath()): SessionToolFilter {
+	const parsed = readConfigFile(file);
+	const enabled = parseToolNames(parsed.enabledTools);
+	const disabled = new Set(parseToolNames(parsed.disabledTools) ?? []);
+	if (parsed.nativeWorkflows !== true) disabled.add("run_workflow");
+	return {
+		...(enabled === undefined ? {} : { enabledTools: enabled.filter((name) => !disabled.has(name)) }),
+		disabledTools: [...disabled],
+	};
+}
+
+function parseToolNames(value: unknown): string[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	return [...new Set(value.filter((entry): entry is string => typeof entry === "string").map((name) => name.trim()).filter(Boolean))];
 }
 
 export function saveCliLocation(
