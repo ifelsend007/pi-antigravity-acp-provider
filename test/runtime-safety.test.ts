@@ -736,6 +736,31 @@ describe("tool projection diagnostics", () => {
 	it.each([
 		["keeps a small image", [{ type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" }], ["[image image/png 8]"]],
 		[
+			"relabels a PNG the tool declared as JPEG",
+			[{ type: "image" as const, data: "iVBORw0KGgoAAAAN", mimeType: "image/jpeg" }],
+			["[image image/png 16]"],
+		],
+		[
+			"relabels a JPEG the tool declared as PNG",
+			[{ type: "image" as const, data: "/9j/4AAQSkZJRgAB", mimeType: "image/png" }],
+			["[image image/jpeg 16]"],
+		],
+		[
+			"relabels a WebP the tool declared as PNG",
+			[{ type: "image" as const, data: "UklGRiQAAABXRUJQ", mimeType: "image/png" }],
+			["[image image/webp 16]"],
+		],
+		[
+			"relabels a GIF the tool declared as PNG",
+			[{ type: "image" as const, data: "R0lGODlhAQABAIAA", mimeType: "image/png" }],
+			["[image image/gif 16]"],
+		],
+		[
+			"keeps an unrecognised payload under its declared type",
+			[{ type: "image" as const, data: "aGVsbG8=", mimeType: "image/heic" }],
+			["[image image/heic 8]"],
+		],
+		[
 			"drops an image above the base64 budget",
 			[{ type: "image" as const, data: "A".repeat(4_194_308), mimeType: "image/png" }],
 			["[Pi omitted an image: image/png is 4194308 base64 characters, above the 4194304 limit]"],
