@@ -230,6 +230,35 @@ describe("extension entry point", () => {
 		expect(ctx.ui.notify.mock.calls.at(-1)![0]).not.toMatch(/workflow/iu);
 	});
 
+	it("persists no-danger, drops the warm CLI process, and can turn the flag back on", async () => {
+		const configFile = path.join(root, "agent", "antigravity-acp-provider", "config.json");
+		fs.mkdirSync(path.dirname(configFile), { recursive: true });
+		const cliPath = path.join(root, "agy.exe");
+		fs.writeFileSync(cliPath, "");
+		fs.writeFileSync(configFile, JSON.stringify({ transport: "cli", cliPath, permissions: "yolo" }));
+		const { pi, ctx } = await load("parent");
+		const { planLaunch } = await import("../src/acp/process.js");
+		const launchArgs = () => planLaunch({ cwd: root }).args;
+		const first = await stream([user("hello")], "parent");
+		expect(first.stopReason).toBe("stop");
+		const [previous] = connections;
+		expect(previous?.process.alive).toBe(true);
+		const command = pi.commands.get("antigravity-acp");
+		if (!command) throw new Error("missing /antigravity-acp command");
+
+		await command.handler("no-danger", ctx as never);
+		expect(launchArgs()).not.toContain("--dangerously-skip-permissions");
+		expect(JSON.parse(fs.readFileSync(configFile, "utf8"))).toEqual({
+			transport: "cli", cliPath, permissions: "yolo", dangerouslySkipPermissions: false,
+		});
+		expect(previous?.process.alive).toBe(false);
+		expect((await stream([user("hello"), first, user("next", 2)], "parent")).stopReason).toBe("stop");
+		expect(connections).toHaveLength(2);
+
+		await command.handler("danger", ctx as never);
+		expect(launchArgs()).toContain("--dangerously-skip-permissions");
+	});
+
 	it("preserves existing updates and permissions subcommand behavior alongside tool-activity", async () => {
 		const { pi, ctx } = await load("parent");
 		const { loadConfig } = await import("../src/config.js");
@@ -263,6 +292,7 @@ describe("status command transport reporting", () => {
 
 		const text = ctx.ui.notify.mock.calls.at(-1)![0] as string;
 		expect(text).toContain("Transport: official Antigravity CLI");
+		expect(text).toContain("CLI --dangerously-skip-permissions: on (configured)");
 		expect(text).not.toContain("Antigravity server:");
 		expect(text).toContain(expected);
 	});

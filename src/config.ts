@@ -103,6 +103,25 @@ export function loadTransport(file = resolveConfigPath()): {
 	};
 }
 
+export function loadDangerouslySkipPermissions(file = resolveConfigPath()): boolean {
+	if (file === resolveConfigPath()) migrateConfig(file);
+	try {
+		const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+		return !("dangerouslySkipPermissions" in parsed) || parsed.dangerouslySkipPermissions === true;
+	} catch (error) {
+		// A broken config must not silently re-enable a previously disabled bypass.
+		if (error instanceof SyntaxError) return false;
+		if (error instanceof Error && "code" in error) return error.code === "ENOENT";
+		throw error;
+	}
+}
+
+export function saveDangerouslySkipPermissions(enabled: boolean, file = resolveConfigPath()): void {
+	if (file === resolveConfigPath()) migrateConfig(file);
+	patchConfigFile({ dangerouslySkipPermissions: enabled }, file);
+}
+
 /** `automatic` upgrades without asking, `notify` only reports a newer release,
  * `manual` silences even the notice. */
 export function loadCliUpdates(file = resolveConfigPath()): RuntimeUpdateMode {

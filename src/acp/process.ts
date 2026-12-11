@@ -4,7 +4,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
-import { loadTransport, type TransportMode } from "../config.js";
+import { loadDangerouslySkipPermissions, loadTransport, type TransportMode } from "../config.js";
 import { resolveAntigravityAcpLaunch } from "./antigravity.js";
 import { resolveAntigravityCli, resolveConfiguredCli } from "./cli.js";
 import { AntigravityAcpError, redact } from "./errors.js";
@@ -323,9 +323,11 @@ export function planLaunch(options: AntigravityProcessOptions): LaunchPlan {
 			);
 		}
 		// The CLI is a PyInstaller bundle too, so its unpacked files need confining.
+		const args = [resolveSupervisorEntry(), "--command", cli.path, "acp"];
+		if (loadDangerouslySkipPermissions()) args.push("--dangerously-skip-permissions");
 		return {
 			command: nodeBinary,
-			args: [resolveSupervisorEntry(), "--command", cli.path, "acp"],
+			args,
 			launchTempRoot: configuredLaunchTempRoot(),
 		};
 	}

@@ -48,15 +48,26 @@ describe("launch planning", () => {
 		expect(plan.command).toBe(process.execPath);
 		expect(plan.args[0]).toBe(resolveSupervisorEntry());
 		expect(plan.args[1]).toBe("--command");
+		expect(plan.args).not.toContain("--dangerously-skip-permissions");
 		expect(plan.launchTempRoot).toBe(path.join(agentDir, "confined"));
 	});
 
-	it("confines the CLI launch and runs it under the watchdog too", () => {
+	it.each([
+		{ name: "no override", config: {}, skip: true },
+		{ name: "explicit opt-in", config: { dangerouslySkipPermissions: true }, skip: true },
+		{ name: "saved opt-out", config: { dangerouslySkipPermissions: false }, skip: false },
+		{ name: "invalid override", config: { dangerouslySkipPermissions: "false" }, skip: false },
+	])("runs the CLI under the watchdog with $name", ({ config, skip }) => {
 		const cli = path.join(agentDir, "agy.exe");
 		fs.writeFileSync(cli, "");
+		fs.writeFileSync(path.join(agentDir, "antigravity-acp-provider", "config.json"), JSON.stringify({
+			launchTempRoot: path.join(agentDir, "confined"), ...config,
+		}));
 		const plan = planLaunch({ cwd: agentDir, env: { ...process.env }, transport: "cli", cliPath: cli });
 		expect(plan.command).toBe(process.execPath);
-		expect(plan.args).toEqual([resolveSupervisorEntry(), "--command", cli, "acp"]);
+		expect(plan.args).toEqual([
+			resolveSupervisorEntry(), "--command", cli, "acp", ...(skip ? ["--dangerously-skip-permissions"] : []),
+		]);
 		expect(plan.launchTempRoot).toBe(path.join(agentDir, "confined"));
 	});
 

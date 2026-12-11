@@ -20,12 +20,14 @@ import {
 	isToolActivityMode,
 	loadCliUpdates,
 	loadConfig,
+	loadDangerouslySkipPermissions,
 	loadSessionToolFilter,
 	loadTransport,
 	permissionModeLabel,
 	resolveConfigRoot,
 	saveCliLocation,
 	saveCliUpdates,
+	saveDangerouslySkipPermissions,
 	saveNativeWorkflows,
 	savePermissionMode,
 	saveRuntimeUpdateMode,
@@ -201,6 +203,18 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				await runSetupWizard(ctx.ui, runtime);
 				return;
 			}
+			if (command === "no-danger" || command === "danger") {
+				const enabled = command === "danger";
+				saveDangerouslySkipPermissions(enabled);
+				await runtime.restartCliConnections();
+				ctx.ui.notify(
+					enabled
+						? "Antigravity CLI permission bypass is on. agy can approve tool requests without asking."
+						: "Antigravity CLI permission bypass is off. The ACP permission mode is unchanged; use /antigravity-acp permissions default to ask for confirmation.",
+					enabled ? "warning" : "info",
+				);
+				return;
+			}
 			if (command === "permissions" || command.startsWith("permissions ")) {
 				let requested = command.slice("permissions".length).trim().replaceAll("-", "_");
 				if (!requested) {
@@ -223,11 +237,13 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				const mode: PermissionMode = requested;
 				await runtime.setPermissionMode(mode);
 				savePermissionMode(mode);
+				const cliBypass = loadTransport().transport === "cli" && loadDangerouslySkipPermissions();
+				const warning = cliBypass
+					? " agy can still approve tool requests without asking; use /antigravity-acp no-danger to disable its CLI bypass."
+					: mode === "yolo" ? " Commands and edits may run without confirmation." : "";
 				ctx.ui.notify(
-					mode === "yolo"
-						? "Antigravity permission mode: yolo. Commands and edits may run without confirmation."
-						: `Antigravity permission mode: ${permissionModeLabel(mode)}.`,
-					mode === "yolo" ? "warning" : "info",
+					`Antigravity permission mode: ${permissionModeLabel(mode)}.${warning}`,
+					warning ? "warning" : "info",
 				);
 				return;
 			}
@@ -344,7 +360,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 			const verbose = command === "doctor --verbose";
 			if (command !== "doctor" && command !== "status" && !verbose) {
 				ctx.ui.notify(
-					"Usage: /antigravity-acp [setup|doctor|status|models|quota|update|updates|cli|logout|account|qualify|permissions|tool-activity|workflows]",
+					"Usage: /antigravity-acp [setup|doctor|status|models|quota|update|updates|cli|logout|account|qualify|permissions|no-danger|danger|tool-activity|workflows]",
 					"warning",
 				);
 				return;
@@ -356,6 +372,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 			if (loadTransport().transport === "cli") {
 				runtimeLines = [
 					`Transport: official Antigravity CLI ${cliRuntime.version ?? "unknown"} (${cliRuntime.path ?? "not found"}); manage it with /antigravity-acp cli`,
+					`CLI --dangerously-skip-permissions: ${loadDangerouslySkipPermissions() ? "on" : "off"} (configured)`,
 					`Authentication: ${
 						cliRuntime.status === "cli-login"
 							? "cli-login (OS keychain, managed by agy)"

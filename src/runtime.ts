@@ -456,6 +456,17 @@ export class AntigravityRuntime {
 		clearAntigravityCredentials();
 	}
 
+	async restartCliConnections(): Promise<void> {
+		this.assertActive();
+		if (this.transport !== "cli") return;
+		// Launch flags cannot change in place; keep the saved sessions for the next process.
+		const previous = [...this.activeConnections];
+		await this.closeBindings();
+		if (previous.some((connection) => connection.process.alive)) {
+			throw new Error("Some existing Antigravity CLI processes did not exit; quit and verify they are stopped.");
+		}
+	}
+
 	setPermissionMode(mode: PermissionMode): Promise<void> {
 		const change = this.modeChanges.then(async () => {
 			this.assertActive();

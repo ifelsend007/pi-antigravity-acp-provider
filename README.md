@@ -96,6 +96,8 @@ On macOS the Antigravity server keeps the consumer token in the login keychain (
 /antigravity-acp permissions default
 /antigravity-acp permissions auto-edit
 /antigravity-acp permissions yolo
+/antigravity-acp no-danger
+/antigravity-acp danger
 /antigravity-acp tool-activity [off|compact|full]
 /antigravity-acp cli [status|update|root [dir]|updates [automatic|notify|manual]]
 ```
@@ -107,6 +109,8 @@ Two hand-edited keys live in the same file and survive every wizard write. `laun
 Three more hand-edited keys filter Antigravity's own tools, which are negotiated per session through `session/new`'s `_meta`. `run_workflow` writes its built-in skill into the session directory, so it is disabled unless `nativeWorkflows` is `true`; `/antigravity-acp workflows on|off` flips that key without editing the file. `disabledTools` adds names to that deny list and `enabledTools` narrows the session to an allow list (denials always win). The same filter is not applied to bridged `pi_*` tools: those are Pi's own and Pi decides about them.
 
 `transport` selects which binary speaks ACP. The default `server` uses the community `agy_acp_server` runtime this provider downloads and verifies. `cli` launches the official `agy acp` binary instead: it logs in through the OS keychain it already owns, needs no runtime download, and advertises the account's full catalog (Gemini, Claude, GPT-OSS, orchestrators) rather than the three ids the community server exposes. `cliPath` pins that binary; otherwise `PI_ANTIGRAVITY_CLI`/`AGY_CLI`, `%LOCALAPPDATA%\Programs\Antigravity`, `~/.gemini/antigravity-cli/bin` and `PATH` are searched.
+
+For `transport: "cli"`, the provider launches `agy acp --dangerously-skip-permissions` by default. `/antigravity-acp no-danger` saves `dangerouslySkipPermissions: false` and closes the current Pi process's ACP connections so the next request uses a fresh CLI process without the flag. `/antigravity-acp danger` turns it back on, and `/antigravity-acp status` shows the configured value. Other running Pi processes must be restarted to stop any CLI processes they already launched. This option does not affect the community server.
 
 `cliRoot` is where the provider installs the CLI it manages: `V:DevCacheagy` when that drive exists, otherwise `~/.local/opt/agy-cli` (`PI_ANTIGRAVITY_CLI_ROOT` overrides both). Installs live at `<root>/<version>/agy[.exe]`, are verified against the sha512 in Google's own auto-updater manifest before a rename publishes them, and the newest three copies are kept so a rollback stays possible. `/antigravity-acp cli update` fetches that manifest and installs the published release, repointing `cliPath` at it; on startup the provider re-checks the same manifest at most every six hours and, depending on `cliUpdates` (`notify` by default, also `automatic` or `manual`), mentions a newer release, installs it silently, or stays quiet.
 
@@ -156,7 +160,9 @@ The model path can also refuse requests with HTTP 429 `RESOURCE_EXHAUSTED` (rate
 
 ## Security boundary
 
-This launches a full coding agent with the user's OS privileges. **The default `yolo` mode permits Antigravity-native commands and edits without confirmation, and answers ACP permission requests automatically (preferring a persistent allow), including those the official `agy acp` CLI raises for every external MCP call.** Use `/antigravity-acp permissions default` for confirmation prompts. Disabling ACP filesystem/terminal **client callbacks is not a sandbox** for Antigravity-native tools. Pi hooks govern tools routed through the `pi_` MCP namespace; Antigravity-native tools remain governed by Antigravity policy and ACP permission requests. New/restored sessions must advertise and confirm the requested permission mode. Unsupported or failed mode changes close affected sessions; an executing turn is stopped before changing its policy. Unexpected mode-change notifications also invalidate the session. Doctor/status distinguishes requested policy from each live binding's confirmed mode. This protocol enforcement is not a sandbox.
+This launches a coding agent with the user's OS privileges. **On the official CLI transport, the default `--dangerously-skip-permissions` flag lets `agy` approve tool requests before Pi can ask you.** It is a process-wide approval bypass, not a switch to Pi's shell, and can also change which operations the native terminal can perform. The separate, default `yolo` session mode permits native commands and edits without confirmation and automatically answers ACP permission requests that reach Pi, preferring a persistent allow. For confirmation prompts, run `/antigravity-acp no-danger` (official CLI only) and `/antigravity-acp permissions default`. Neither command revokes existing tool grants or provides a sandbox.
+
+Disabling ACP filesystem/terminal **client callbacks is not a sandbox** for Antigravity-native tools. Pi hooks govern tools routed through the `pi_` MCP namespace; Antigravity-native tools remain governed by Antigravity policy. New/restored sessions must advertise and confirm the requested permission mode. Unsupported or failed mode changes close affected sessions; an executing turn is stopped before changing its policy. Unexpected mode-change notifications also invalidate the session. Doctor/status distinguishes the configured CLI launch flag, requested permission mode, and each live binding's confirmed mode.
 
 ## Compatibility
 
