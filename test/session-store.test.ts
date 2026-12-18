@@ -53,6 +53,21 @@ describe("AcpSessionStore", () => {
 		expect(store.get("pi-1")).toBeUndefined();
 	});
 
+	it("removes a binding only when it still points at the expected ACP session", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-sessions-"));
+		roots.push(root);
+		const store = new AcpSessionStore(path.join(root, "sessions.json"));
+		const record = {
+			piSessionId: "pi-1", acpModelId: "gemini-low", cwd: "/tmp/project",
+			messageCount: 2, historyFingerprint: "abc", lastActive: Date.now(),
+		};
+		store.save({ ...record, acpSessionId: "acp-new" });
+		store.removeIfMatches("pi-1", "acp-stale");
+		expect(store.get("pi-1")?.acpSessionId).toBe("acp-new");
+		store.removeIfMatches("pi-1", "acp-new");
+		expect(store.get("pi-1")).toBeUndefined();
+	});
+
 	it("ignores malformed records", () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-sessions-"));
 		roots.push(root);

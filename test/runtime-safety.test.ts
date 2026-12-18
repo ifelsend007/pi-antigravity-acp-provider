@@ -681,6 +681,23 @@ describe("quota exhaustion", () => {
 		expect(message.errorMessage).toMatch(/quota exceeded/u);
 	});
 
+	it("recognizes JSON quota details and their reset timestamp in a reply", async () => {
+		const { runtime, store } = quotaSetup();
+		const message = await turn(runtime, [user("json reply")], "quota-json");
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toBe("Antigravity quota exceeded for gemini-test. Resets at 2026-11-09T01:05:00.000Z.");
+		expect(isRetryableAssistantError(message)).toBe(false);
+		expect(store.get("quota-json")?.messageCount ?? 0).toBe(0);
+	});
+
+	it("classifies quota JSON carried by an ACP error as a non-retryable reset", async () => {
+		const { runtime } = quotaSetup();
+		const message = await turn(runtime, [user("json-error")], "quota-json-error");
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toBe("Antigravity quota exceeded for gemini-test. Resets at 2026-11-09T01:05:00.000Z.");
+		expect(isRetryableAssistantError(message)).toBe(false);
+	});
+
 	it("fails a turn stuck on 429 RESOURCE_EXHAUSTED retries without Pi retrying it", async () => {
 		const fixture = setup();
 		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
@@ -697,6 +714,38 @@ describe("quota exhaustion", () => {
 		const message = await turn(runtime, [user("quoted")], "quota");
 		expect(message.stopReason).toBe("stop");
 		expect(message.content).toEqual([expect.objectContaining({ type: "text", text: expect.stringContaining("You have reached your current quota") })]);
+	});
+});
+
+describe("broken native session recovery", () => {
+	it.each([
+		["signature", "messages.3.content.0.thinking.signature"],
+		["signature-token", "INVALID_THINKING_SIGNATURE"],
+		["signature-structured", "INVALID_THINKING_SIGNATURE"],
+		["media", "inline media budget exceeded"],
+		["media-token", "INLINE_MEDIA_BUDGET_EXCEEDED"],
+	] as const)("rebuilds the native session on the next turn (%s)", async (prompt, detail) => {
+		const probe = setup("broken-history", "yolo");
+		const store = new AcpSessionStore(path.join(probe.root, "sessions.json"));
+		const { runtime, connections, entries } = setup("broken-history", "yolo", store);
+		try {
+			const first = await turn(runtime, [user(prompt)], "broken-history");
+			expect(first.stopReason).toBe("error");
+			expect(first.errorMessage).toContain(detail);
+			expect(store.get("broken-history")).toBeUndefined();
+
+			const second = await turn(runtime, [user(prompt), first, user("next", 2)], "broken-history");
+			expect(second.stopReason).toBe("stop");
+			expect(connections).toHaveLength(2);
+			expect(entries().filter((entry) => entry.method === "session/new")).toHaveLength(2);
+			const prompts = entries().filter((entry) => entry.method === "session/prompt");
+			expect(prompts).toHaveLength(2);
+			expect(JSON.stringify(prompts[1]?.prompt)).toContain("next");
+			expect(JSON.stringify(prompts[1]?.prompt)).toContain(prompt);
+			expect(store.get("broken-history")).toBeDefined();
+		} finally {
+			await runtime.close();
+		}
 	});
 });
 

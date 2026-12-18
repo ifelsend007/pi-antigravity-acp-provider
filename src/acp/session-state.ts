@@ -78,6 +78,24 @@ export function splitSessionModelId(state: SessionState, modelId: string): { bas
 	return undefined;
 }
 
+export function isQualifiedModelOption(value: string, thoughtOptions: readonly SessionConfigSelectOption[]): boolean {
+	return splitEffortSuffix(value) !== undefined ||
+		thoughtOptions.some((option) => option.value.length > 0 && value.endsWith(`-${option.value}`));
+}
+
+/** Project one model option using the thought levels currently advertised for it. */
+export function currentModelCatalog(state: SessionState, model: SessionConfigSelectOption): AcpModelInfo[] {
+	const thought = findSessionSelector(state, "thought_level");
+	const levels = thought ? selectorValues(thought) : [];
+	if (levels.length === 0 || isQualifiedModelOption(model.value, levels)) {
+		return [{ modelId: model.value, name: model.name }];
+	}
+	return levels.map((level) => ({
+		modelId: `${model.value}-${level.value}`,
+		name: `${model.name} (${level.name})`,
+	}));
+}
+
 export function sessionModels(state: SessionState): { currentModelId: string; availableModels: AcpModelInfo[] } | undefined {
 	const selector = findSessionSelector(state, "model");
 	if (!selector) return state.models ?? undefined;
@@ -85,8 +103,7 @@ export function sessionModels(state: SessionState): { currentModelId: string; av
 	const modelOptions = selectorValues(selector);
 	if (thoughtSelector) {
 		const thoughtOptions = selectorValues(thoughtSelector);
-		const qualified = (id: string) => splitEffortSuffix(id) !== undefined ||
-			thoughtOptions.some((option) => option.value.length > 0 && id.endsWith(`-${option.value}`));
+		const qualified = (id: string) => isQualifiedModelOption(id, thoughtOptions);
 		if (thoughtOptions.length > 0 && modelOptions.some((option) => !qualified(option.value))) {
 			const currentModelId =
 				qualified(selector.currentValue) || !thoughtSelector.currentValue
@@ -95,14 +112,7 @@ export function sessionModels(state: SessionState): { currentModelId: string; av
 			// The CLI advertises exactly the (model, effort) pairs that exist — Argon has no
 			// xhigh — so a cross-product would publish IDs the server rejects with -32602.
 			const advertised = state.models?.availableModels;
-			const synthesized = modelOptions.flatMap((modelOpt) =>
-				qualified(modelOpt.value)
-					? [{ modelId: modelOpt.value, name: modelOpt.name }]
-					: thoughtOptions.map((thoughtOpt) => ({
-							modelId: `${modelOpt.value}-${thoughtOpt.value}`,
-							name: `${modelOpt.name} (${thoughtOpt.name})`,
-						})),
-			);
+			const synthesized = modelOptions.flatMap((modelOpt) => currentModelCatalog(state, modelOpt));
 			// Only IDs this session actually offers survive: either a selector value
 			// (models without an effort axis) or a real model/effort pair.
 			const synthesizedIds = new Set(synthesized.map((model) => model.modelId));

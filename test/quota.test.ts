@@ -24,6 +24,42 @@ describe("quotaExhaustion", () => {
 			.toEqual({ resetAt: "2026-10-02T14:00:00.000Z" });
 	});
 
+	const jsonQuota = (metadata: Record<string, string> = {}, pretty = false) =>
+		`RESOURCE_EXHAUSTED (code 429): quota exhausted\n\n${JSON.stringify({
+			error: { code: 429, message: "Quota exceeded", status: "RESOURCE_EXHAUSTED",
+				details: [{ reason: "QUOTA_EXHAUSTED", metadata }] },
+		}, null, pretty ? 2 : undefined)}`;
+
+	it.each([false, true])("parses JSON quota details and prefers the reset timestamp (pretty=%s)", (pretty) => {
+		const text = jsonQuota({
+			quotaResetTimeStamp: "2026-11-09T01:05:00Z",
+			quotaResetDelay: "3600s",
+			retryDelay: "42s",
+		}, pretty);
+		expect(quotaExhaustion(text, now)).toEqual({ resetAt: "2026-11-09T01:05:00.000Z" });
+	});
+
+	it("falls back through JSON reset delays and a duration in the message", () => {
+		expect(quotaExhaustion(jsonQuota({ quotaResetDelay: "2h30m15s" }), now))
+			.toEqual({ resetAt: new Date(now + 9_015_000).toISOString() });
+		expect(quotaExhaustion(jsonQuota({ retryDelay: "42s" }), now))
+			.toEqual({ resetAt: new Date(now + 42_000).toISOString() });
+		const text = `${jsonQuota({})}\nYour quota will reset after 4m42s.`;
+		expect(quotaExhaustion(text, now)).toEqual({ resetAt: new Date(now + 282_000).toISOString() });
+		expect(quotaExhaustion(`${jsonQuota({ retryDelay: "1000μs" })}`, now))
+			.toEqual({ resetAt: new Date(now + 1).toISOString() });
+	});
+
+	it("matches a JSON quota reason without a reset clause", () => {
+		expect(quotaExhaustion(jsonQuota({ quotaResetTimeStamp: "not-a-date" }), now)).toEqual({});
+		expect(quotaExhaustion(jsonQuota({ quotaResetDelay: "not-a-date-1s" }), now)).toEqual({});
+		const unrelated = JSON.stringify({ error: {
+			code: 429, status: "RESOURCE_EXHAUSTED", retryDelay: "42s",
+			details: [{ reason: "QUOTA_EXHAUSTED", metadata: {} }],
+		} });
+		expect(quotaExhaustion(unrelated, now)).toEqual({});
+	});
+
 	it("matches the notice without a reset sentence", () => {
 		expect(quotaExhaustion(notice(), now)).toEqual({});
 		expect(quotaExhaustion(`\n${notice()}\n`, now)).toEqual({});
@@ -31,6 +67,8 @@ describe("quotaExhaustion", () => {
 
 	it("ignores other text", () => {
 		expect(quotaExhaustion("Hello", now)).toBeUndefined();
+		expect(quotaExhaustion("The status code was QUOTA_EXHAUSTED without a reason field.", now)).toBeUndefined();
+		expect(quotaExhaustion('Note: reason: "QUOTA_EXHAUSTED" in prose only', now)).toBeUndefined();
 		expect(quotaExhaustion("Usage Limit Reached", now)).toBeUndefined();
 		expect(quotaExhaustion(`${notice()} Anything else.`, now)).toBeUndefined();
 		expect(quotaExhaustion(notice(" Your limit will reset in soon."), now)).toBeUndefined();

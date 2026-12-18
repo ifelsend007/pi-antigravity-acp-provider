@@ -16,21 +16,31 @@ import {
 
 import { PACKAGE_VERSION } from "../constants.js";
 import { loadSessionToolFilter, type SessionToolFilter } from "../config.js";
+import { PI_BRIDGE_SERVER_NAME } from "../mcp/bridge.js";
 import { boundedNdjsonStream } from "./bounded-stream.js";
-import { abortError, AntigravityAcpError, redact } from "./errors.js";
+import { abortError, AntigravityAcpError, errorMessage, redact } from "./errors.js";
 import { AntigravityProcess, type AntigravityProcessOptions } from "./process.js";
 import { PromptWatchdog } from "./prompt-watchdog.js";
 import { ResourceExhaustionTracker } from "./quota.js";
 import {
+	currentModelCatalog,
 	decodeSessionState,
 	findSessionSelector,
+	selectorValues,
+	sessionModels,
 	splitSessionModelId,
+	type AcpModelInfo,
 	type AcpNewSessionResponse,
 	type SessionSelectorCategory,
 	type SessionState,
 } from "./session-state.js";
 
 const DEFAULT_OPERATION_TIMEOUT_MS = 120_000;
+const EAGER_MCP_SERVERS_VERSION = [1, 5, 26] as const;
+
+type SessionToolMetadata = {
+	antigravity: SessionToolFilter & { eagerMcpServers?: string[] };
+};
 
 export interface AntigravityConnectionHandlers {
 	onUpdate?: (notification: SessionNotification) => void | Promise<void>;
@@ -54,7 +64,7 @@ export class AntigravityAcpConnection {
 	readonly process: AntigravityProcess;
 	readonly initialized: Promise<InitializeResponse>;
 	private readonly connection: ClientConnection;
-	private readonly sessionToolMetadata: { antigravity: SessionToolFilter };
+	private readonly toolFilter: SessionToolFilter;
 	private readonly operationTimeoutMs: number;
 	private readonly promptIdleTimeoutMs: number;
 	private readonly promptWorkIdleTimeoutMs: number;
@@ -68,7 +78,7 @@ export class AntigravityAcpConnection {
 
 	constructor(options: AntigravityConnectionOptions) {
 		this.handlers = options.handlers ?? {};
-		this.sessionToolMetadata = { antigravity: options.toolFilter ?? loadSessionToolFilter() };
+		this.toolFilter = options.toolFilter ?? loadSessionToolFilter();
 		this.operationTimeoutMs = options.operationTimeoutMs ?? DEFAULT_OPERATION_TIMEOUT_MS;
 		this.promptIdleTimeoutMs = options.promptIdleTimeoutMs ?? 10 * 60_000;
 		this.promptWorkIdleTimeoutMs = options.promptWorkIdleTimeoutMs ?? 60 * 60_000;
@@ -184,10 +194,14 @@ export class AntigravityAcpConnection {
 		signal?: AbortSignal,
 		mcpServers: McpServer[] = [],
 	): Promise<AcpNewSessionResponse> {
-		await this.initialize();
+		const initialized = await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers, _meta: this.sessionToolMetadata }),
+				this.connection.agent.request(methods.agent.session.new, {
+					cwd,
+					mcpServers,
+					_meta: this.sessionToolMetadata(initialized, mcpServers),
+				}),
 				this.operationTimeoutMs,
 				"session/new",
 			),
@@ -207,10 +221,15 @@ export class AntigravityAcpConnection {
 		mcpServers: McpServer[] = [],
 		signal?: AbortSignal,
 	): Promise<SessionState> {
-		await this.initialize();
+		const initialized = await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata }),
+				this.connection.agent.request(methods.agent.session.load, {
+					sessionId,
+					cwd,
+					mcpServers,
+					_meta: this.sessionToolMetadata(initialized, mcpServers),
+				}),
 				this.operationTimeoutMs,
 				"session/load",
 			),
@@ -225,16 +244,104 @@ export class AntigravityAcpConnection {
 		mcpServers: McpServer[] = [],
 		signal?: AbortSignal,
 	): Promise<SessionState> {
-		await this.initialize();
+		const initialized = await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata }),
+				this.connection.agent.request(methods.agent.session.resume, {
+					sessionId,
+					cwd,
+					mcpServers,
+					_meta: this.sessionToolMetadata(initialized, mcpServers),
+				}),
 				this.operationTimeoutMs,
 				"session/resume",
 			),
 			signal,
 		);
 		return this.updateSessionState(sessionId, response);
+	}
+
+	async discoverSessionModels(sessionId: string, signal?: AbortSignal): Promise<AcpModelInfo[]> {
+		await this.initialize(signal);
+		const initial = this.getSessionState(sessionId);
+		const selector = findSessionSelector(initial, "model");
+		if (!selector) return sessionModels(initial)?.availableModels ?? [];
+		const options = selectorValues(selector);
+		const initialSplit = splitSessionModelId(initial, selector.currentValue);
+		const originalOption = options.find((option) => option.value === selector.currentValue) ??
+			(initialSplit ? options.find((option) => option.value === initialSplit.base) : undefined);
+		const original = originalOption ?? { value: initialSplit?.base ?? selector.currentValue, name: initialSplit?.base ?? selector.currentValue };
+		const initialThought = findSessionSelector(initial, "thought_level");
+		const originalEffort = initialSplit?.effort ?? initialThought?.currentValue;
+		const observations = new Map<string, AcpModelInfo[]>();
+		if (originalOption) observations.set(originalOption.value, currentModelCatalog(initial, originalOption));
+		let probeFailed = false;
+		let probeError: unknown;
+		let probed = false;
+		try {
+			for (const option of options) {
+				if (observations.has(option.value)) continue;
+				probed = true;
+				await this.setModel(sessionId, option.value, signal);
+				const state = this.getSessionState(sessionId);
+				if (findSessionSelector(state, "model")?.currentValue !== option.value) {
+					throw new AntigravityAcpError("protocol", `Antigravity did not confirm discovered model '${option.value}'`);
+				}
+				observations.set(option.value, currentModelCatalog(state, option));
+			}
+		} catch (error) {
+			probeFailed = true;
+			probeError = error;
+		}
+		if (probed) {
+			try {
+				await this.restoreDiscoveredSelection(sessionId, original, originalEffort, signal);
+			} catch (restoreError) {
+				if (probeFailed) {
+					const describe = (cause: unknown) => cause instanceof AntigravityAcpError
+						? `${cause.code}: ${errorMessage(cause)}`
+						: errorMessage(cause);
+					throw new AggregateError(
+						[probeError, restoreError],
+						`Antigravity model discovery failed (${describe(probeError)}) and restoring selection also failed (${describe(restoreError)})`,
+					);
+				}
+				throw restoreError;
+			}
+		}
+		if (probeFailed) throw probeError;
+		const seen = new Set<string>();
+		const available: AcpModelInfo[] = [];
+		for (const option of options) {
+			for (const entry of observations.get(option.value) ?? []) {
+				if (seen.has(entry.modelId)) continue;
+				seen.add(entry.modelId);
+				available.push(entry);
+			}
+		}
+		return available;
+	}
+
+	private async restoreDiscoveredSelection(
+		sessionId: string,
+		original: { value: string; name: string },
+		effort: string | undefined,
+		signal?: AbortSignal,
+	): Promise<void> {
+		await this.setModel(sessionId, original.value, signal);
+		const state = this.getSessionState(sessionId);
+		if (findSessionSelector(state, "model")?.currentValue !== original.value) {
+			throw new AntigravityAcpError("protocol", `Antigravity did not restore original model '${original.value}'`);
+		}
+		const currentEffort = findSessionSelector(state, "thought_level")?.currentValue;
+		if (effort !== undefined) {
+			if (currentEffort !== effort) await this.setModel(sessionId, `${original.value}-${effort}`, signal);
+			const restored = this.getSessionState(sessionId);
+			if (findSessionSelector(restored, "model")?.currentValue !== original.value ||
+				findSessionSelector(restored, "thought_level")?.currentValue !== effort) {
+				throw new AntigravityAcpError("protocol", `Antigravity did not restore original model '${original.value}' and thought_level '${effort}'`);
+			}
+		}
 	}
 
 	async setModel(sessionId: string, modelId: string, signal?: AbortSignal): Promise<void> {
@@ -288,6 +395,18 @@ export class AntigravityAcpConnection {
 
 	getSessionState(sessionId: string): SessionState {
 		return this.sessions.get(sessionId) ?? {};
+	}
+
+	private sessionToolMetadata(initialized: InitializeResponse, mcpServers: readonly McpServer[]): SessionToolMetadata {
+		const eager = supportsEagerMcpServers(initialized.agentInfo?.version) &&
+			mcpServers.some((server) => server.name === PI_BRIDGE_SERVER_NAME)
+			? [PI_BRIDGE_SERVER_NAME]
+			: [];
+		return {
+			antigravity: eager.length > 0
+				? { ...this.toolFilter, eagerMcpServers: eager }
+				: this.toolFilter,
+		};
 	}
 
 	/** A parked Pi tool gets the bounded work-inactivity window, not an absolute deadline. */
@@ -499,5 +618,23 @@ function classifyError(error: unknown): Error {
 function structuredErrorDetail(data: unknown): string | undefined {
 	if (!data || typeof data !== "object") return undefined;
 	const detail = (data as { details?: unknown }).details;
-	return typeof detail === "string" && detail.trim() ? redact(detail.trim()) : undefined;
+	if (typeof detail === "string") return detail.trim() ? redact(detail.trim()) : undefined;
+	if (detail === undefined || detail === null) return undefined;
+	try {
+		const serialized = JSON.stringify(detail);
+		return serialized && serialized !== "{}" ? redact(serialized) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function supportsEagerMcpServers(version: string | undefined): boolean {
+	const normalized = version?.trim().replace(/^(?:agy_acp_server_)?v?/iu, "") ?? "";
+	const match = /^(\d+)\.(\d+)\.(\d+)(?:[.+-]|$)/u.exec(normalized);
+	if (!match) return false;
+	for (let index = 0; index < EAGER_MCP_SERVERS_VERSION.length; index++) {
+		const difference = Number(match[index + 1]) - EAGER_MCP_SERVERS_VERSION[index]!;
+		if (difference !== 0) return difference > 0;
+	}
+	return true;
 }

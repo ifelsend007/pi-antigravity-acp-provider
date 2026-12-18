@@ -35,6 +35,95 @@ describe("model selection integration", () => {
 		} finally { await acp.close(); }
 	});
 
+	it("discovers each model's own thought levels and restores the original model and effort", async () => {
+		const acp = connection("probe-efforts");
+		try {
+			const session = await acp.newSession(process.cwd());
+			expect(sessionModels(acp.getSessionState(session.sessionId))?.currentModelId).toBe("gemini-a-high");
+			const models = await acp.discoverSessionModels(session.sessionId);
+			expect(models.map((model) => model.modelId)).toEqual([
+				"gemini-a-low", "gemini-a-medium", "gemini-a-high",
+				"gemini-b-low", "gemini-b-medium",
+			]);
+			const restored = acp.getSessionState(session.sessionId);
+			expect(findSessionSelector(restored, "model")?.currentValue).toBe("gemini-a");
+			expect(findSessionSelector(restored, "thought_level")?.currentValue).toBe("high");
+		} finally { await acp.close(); }
+	});
+
+	it("probes options that look effort-qualified instead of trusting the initial selector", async () => {
+		const acp = connection("probe-qualified");
+		try {
+			const session = await acp.newSession(process.cwd());
+			const models = await acp.discoverSessionModels(session.sessionId);
+			expect(models.map((model) => model.modelId)).toContain("gemini-b-off-low");
+			expect(models.map((model) => model.modelId)).toContain("gemini-b-off-medium");
+			expect(models.map((model) => model.modelId)).not.toContain("gemini-b-off");
+			const restored = acp.getSessionState(session.sessionId);
+			expect(findSessionSelector(restored, "model")?.currentValue).toBe("gemini-a");
+			expect(findSessionSelector(restored, "thought_level")?.currentValue).toBe("high");
+		} finally { await acp.close(); }
+	});
+
+	it("still probes models when the initial current value is effort-qualified", async () => {
+		const acp = connection("probe-qualified-current");
+		try {
+			const session = await acp.newSession(process.cwd());
+			const models = await acp.discoverSessionModels(session.sessionId);
+			expect(models.map((model) => model.modelId)).toEqual([
+				"gemini-a-low", "gemini-a-medium", "gemini-a-high",
+				"gemini-b-low", "gemini-b-medium",
+			]);
+			const restored = acp.getSessionState(session.sessionId);
+			expect(findSessionSelector(restored, "model")?.currentValue).toBe("gemini-a");
+			expect(findSessionSelector(restored, "thought_level")?.currentValue).toBe("high");
+		} finally { await acp.close(); }
+	});
+
+	it("reports both probe and restore failures without losing their messages", async () => {
+		const acp = connection("probe-and-restore-fail");
+		try {
+			const session = await acp.newSession(process.cwd());
+			await expect(acp.discoverSessionModels(session.sessionId)).rejects.toThrow(/probe failed.*restore failed/u);
+		} finally { await acp.close(); }
+	});
+
+	it("restores the original selection when a later model probe fails", async () => {
+		const acp = connection("probe-restore-fail");
+		try {
+			const session = await acp.newSession(process.cwd());
+			await expect(acp.discoverSessionModels(session.sessionId)).rejects.toThrow("probe failed");
+			const restored = acp.getSessionState(session.sessionId);
+			expect(findSessionSelector(restored, "model")?.currentValue).toBe("gemini-a");
+			expect(findSessionSelector(restored, "thought_level")?.currentValue).toBe("high");
+		} finally { await acp.close(); }
+	});
+
+	it("discovers other models' thought levels when the default model has no effort selector", async () => {
+		const acp = connection("probe-default-none");
+		try {
+			const session = await acp.newSession(process.cwd());
+			expect(sessionModels(acp.getSessionState(session.sessionId))?.availableModels).toEqual([
+				{ modelId: "gemini-a", name: "gemini-a" }, { modelId: "gemini-b", name: "gemini-b" },
+			]);
+			expect((await acp.discoverSessionModels(session.sessionId)).map((model) => model.modelId)).toEqual([
+				"gemini-a", "gemini-b-low", "gemini-b-medium",
+			]);
+			expect(findSessionSelector(acp.getSessionState(session.sessionId), "model")?.currentValue).toBe("gemini-a");
+		} finally { await acp.close(); }
+	});
+
+	it("uses per-model thought probing in runtime discovery", async () => {
+		const runtime = new AntigravityRuntime((options) => connection("probe-efforts", options));
+		try {
+			const models = await runtime.discoverModels(undefined);
+			expect(models.map((model) => model.modelId)).toEqual([
+				"gemini-a-low", "gemini-a-medium", "gemini-a-high",
+				"gemini-b-low", "gemini-b-medium",
+			]);
+		} finally { await runtime.close(); }
+	});
+
 	it("prefers an exact native model ID to splitting a matching suffix", async () => {
 		const acp = connection("native-id");
 		try {

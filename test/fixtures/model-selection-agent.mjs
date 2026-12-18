@@ -6,19 +6,30 @@ const scenario = process.argv[2] ?? "split";
 let model = "gemini-a";
 let effort = "high";
 let mode = "default";
+let qualifiedModel = scenario === "probe-qualified-current";
 const legacy = scenario.startsWith("legacy");
 const thoughtId = scenario === "category-only" ? "custom-thinking" :
 	scenario === "thought-alias" ? "thought_level" : "thinking_level";
 const values = (ids) => ids.map((value) => ({ value, name: value }));
+const probeLevels = {
+	"gemini-a": ["low", "medium", "high"], "gemini-b": ["low", "medium"], "gemini-b-off": ["low", "medium"],
+};
+const modelIds = () => [
+	"gemini-a", "gemini-b",
+	...(scenario === "native-id" ? ["gemini-a-low"] : []),
+	...(scenario === "probe-qualified" ? ["gemini-b-off"] : []),
+	...(["probe-restore-fail", "probe-and-restore-fail"].includes(scenario) ? ["gemini-c"] : []),
+];
+const levels = () => scenario === "probe-qualified" && model === "gemini-a" ? ["off", ...probeLevels[model]] :
+	scenario.startsWith("probe-") ? probeLevels[model] : ["off", "low", "medium", "high"];
+const hidesThoughtForDefault = () => scenario === "probe-default-none" && model === "gemini-a";
 const configOptions = () => [
-	{ id: "model", name: "Model", category: "model", type: "select", currentValue: model,
-		options: [{ group: "google", name: "Google", options: values([
-			"gemini-a", "gemini-b", ...(scenario === "native-id" ? ["gemini-a-low"] : []),
-		]) }] },
-	...(!legacy && !(scenario === "disappearing" && model === "gemini-b") ? [{
+	{ id: "model", name: "Model", category: "model", type: "select", currentValue: qualifiedModel ? `${model}-${effort}` : model,
+		options: [{ group: "google", name: "Google", options: values(modelIds()) }] },
+	...(!legacy && !hidesThoughtForDefault() && !(scenario === "disappearing" && model === "gemini-b") ? [{
 		id: thoughtId, name: "Thinking", type: "select", currentValue: effort,
 		...(["thinking-alias", "thought-alias"].includes(scenario) ? {} : { category: "thought_level" }),
-		options: [{ group: "levels", name: "Levels", options: values(["off", "low", "medium", "high"]) }],
+		options: [{ group: "levels", name: "Levels", options: values(levels()) }],
 	}] : []),
 	{ id: "mode", name: "Mode", category: "mode", type: "select", currentValue: mode,
 		options: values(["default", "auto_edit", "yolo"]) },
@@ -40,8 +51,18 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 			send({ jsonrpc: "2.0", id, error: { code: scenario === "selector-auth" ? -32000 : -32602, message: "Selector update rejected" } });
 			continue;
 		}
-		if (params.configId === "model" && ["gemini-a", "gemini-b", ...(scenario === "native-id" ? ["gemini-a-low"] : [])].includes(params.value)) {
+		if (["probe-restore-fail", "probe-and-restore-fail"].includes(scenario) && params.configId === "model" && params.value === "gemini-c") {
+			send({ jsonrpc: "2.0", id, error: { code: -32602, message: "probe failed" } });
+			continue;
+		}
+		if (scenario === "probe-and-restore-fail" && params.configId === "model" && params.value === "gemini-a") {
+			send({ jsonrpc: "2.0", id, error: { code: -32602, message: "restore failed" } });
+			continue;
+		}
+		if (params.configId === "model" && modelIds().includes(params.value)) {
+			qualifiedModel = false;
 			if (scenario !== "ignored-base") model = params.value;
+			if (scenario.startsWith("probe-") && !probeLevels[model].includes(effort)) effort = probeLevels[model][0];
 		} else if (params.configId === thoughtId) {
 			if (!(scenario === "reject-low" && params.value === "low")) effort = params.value;
 			if (scenario === "model-drift") model = "gemini-a";

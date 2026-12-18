@@ -23,7 +23,7 @@ function writeConfig(config: Record<string, unknown>): void {
 	fs.writeFileSync(configPath, JSON.stringify(config));
 }
 
-function setup(cwd: string) {
+function setup(cwd: string, env: Record<string, string> = {}) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-native-workflows-"));
 	directories.push(root);
 	const log = path.join(root, "calls.jsonl");
@@ -32,12 +32,12 @@ function setup(cwd: string) {
 		cwd,
 		command: process.execPath,
 		args: [fakeAgent],
-		env: { ...process.env, FAKE_AGENT_LOG_FILE: log, FAKE_AGENT_WRITE_RUN_WORKFLOW: "1" },
+		env: { ...process.env, FAKE_AGENT_LOG_FILE: log, FAKE_AGENT_WRITE_RUN_WORKFLOW: "1", ...env },
 	});
 	const entries = () =>
 		fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
 			method: string;
-			meta?: { antigravity?: { enabledTools?: string[]; disabledTools: string[] } };
+			meta?: { antigravity?: { enabledTools?: string[]; disabledTools: string[]; eagerMcpServers?: string[] } };
 		});
 	return { connection, entries };
 }
@@ -87,6 +87,49 @@ describe("Antigravity built-in tool filter", () => {
 		}
 		expect(entries().find((candidate) => candidate.method === request)?.meta)
 			.toEqual({ antigravity: { disabledTools: ["run_workflow"] } });
+	});
+
+	it.each([
+		["1.5.25", undefined],
+		["1.5.26", ["pi-bridge"]],
+		["1.5.29", ["pi-bridge"]],
+		["agy_acp_server_1.5.26", ["pi-bridge"]],
+		["v1.5.29", ["pi-bridge"]],
+	] as const)("enables eager MCP tools according to the CLI version (%s)", async (version, eager) => {
+		writeConfig({});
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "acp-tool-cwd-"));
+		directories.push(cwd);
+		const { connection, entries } = setup(cwd, { FAKE_AGENT_VERSION: version });
+		try {
+			await connection.initialize();
+			await connection.newSession(cwd, undefined, [
+				{ type: "http", name: "other", url: "http://127.0.0.1:9/mcp", headers: [] },
+				{ type: "http", name: "pi-bridge", url: "http://127.0.0.1:9/mcp", headers: [] },
+			]);
+		} finally {
+			await connection.close();
+		}
+		const meta = entries().find((candidate) => candidate.method === "session/new")?.meta?.antigravity;
+		expect(meta?.disabledTools).toEqual(["run_workflow"]);
+		expect(meta?.eagerMcpServers).toEqual(eager);
+	});
+
+	it.each(["loadSession", "resumeSession"] as const)("keeps eager MCP metadata on %s", async (method) => {
+		writeConfig({});
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "acp-tool-cwd-"));
+		directories.push(cwd);
+		const { connection, entries } = setup(cwd, { FAKE_AGENT_VERSION: "1.5.29" });
+		try {
+			await connection.initialize();
+			await connection[method]("fake-session", cwd, [
+				{ type: "http", name: "pi-bridge", url: "http://127.0.0.1:9/mcp", headers: [] },
+			]);
+		} finally {
+			await connection.close();
+		}
+		const request = method === "loadSession" ? "session/load" : "session/resume";
+		expect(entries().find((candidate) => candidate.method === request)?.meta?.antigravity?.eagerMcpServers)
+			.toEqual(["pi-bridge"]);
 	});
 
 	it.each([

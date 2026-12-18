@@ -8,9 +8,9 @@ A first-class [Pi](https://github.com/earendil-works/pi) provider for **Google A
 
 - Registers `antigravity-acp/*` models backed by Google Antigravity.
 - Uses ACP protocol v1 and the official TypeScript SDK.
-- Collapses Antigravity's effort-qualified IDs into one entry per model; Pi's Shift+Tab reasoning control selects low/medium/high and, where advertised, xhigh dynamically.
+- Collapses Antigravity's effort-qualified IDs into one entry per model; Pi's Shift+Tab reasoning control selects low/medium/high and, where advertised, xhigh dynamically. Discovery probes each advertised model's own thought levels, then restores the original model and effort.
 - Estimates token costs from known model-family catalog rates; these are reference estimates, not Antigravity subscription charges.
-- Supports Pi streaming, cancellation, usage/quota metadata, lifecycle cleanup, and persisted ACP session restoration across Pi restarts.
+- Supports Pi streaming, cancellation, usage/quota metadata (including structured JSON quota errors and reset times), lifecycle cleanup, and persisted ACP session restoration across Pi restarts. Permanently invalid native history is discarded so the next turn rebuilds a fresh session from Pi context.
 - Routes compatible Pi tools through an authenticated loopback MCP bridge; doctor/status names omitted tools and their reasons.
 - Supports persisted `default`, `auto-edit`, and `yolo` Antigravity permission modes. The requested default is `yolo`; switching to a prompting mode retains the single-use, fail-closed Pi permission broker.
 - Advertises no ACP filesystem or terminal client capabilities.

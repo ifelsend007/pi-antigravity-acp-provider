@@ -17,6 +17,7 @@ import { projectToolSchema } from "./schema.js";
 
 const BODY_LIMIT = 1024 * 1024;
 const DEFAULT_PROGRESS_KEEPALIVE_MS = 15_000;
+export const PI_BRIDGE_SERVER_NAME = "pi-bridge";
 
 interface BridgeTool {
 	mcpName: string;
@@ -111,7 +112,7 @@ export class PiMcpBridge {
 		if (!this.url) throw new AntigravityAcpError("spawn", "MCP bridge is not listening");
 		return {
 			type: "http",
-			name: "pi-bridge",
+			name: PI_BRIDGE_SERVER_NAME,
 			url: this.url,
 			headers: [{ name: "Authorization", value: `Bearer ${this.token}` }],
 		};
@@ -141,7 +142,7 @@ export class PiMcpBridge {
 		protocol.setRequestHandler(CallToolRequestSchema, async (call, extra) => {
 			const tool = this.tools.find((candidate) => candidate.mcpName === call.params.name);
 			if (!tool) return toolError("Unknown or inactive Pi tool");
-			const args = call.params.arguments ?? {};
+			const args = stripDisplayToolSummary(tool.originalSchema, call.params.arguments ?? {});
 			try {
 				if (!Value.Check(tool.originalSchema, args)) {
 					return toolError("Arguments failed the original Pi tool schema");
@@ -200,6 +201,59 @@ export class PiMcpBridge {
 			await protocol.close();
 		}
 	}
+}
+
+function stripDisplayToolSummary(
+	schema: Tool["parameters"],
+	args: Record<string, unknown>,
+): Record<string, unknown> {
+	if (!Object.hasOwn(args, "toolSummary")) return args;
+	try {
+		if (schemaAllowsToolSummary(schema, schema, args.toolSummary)) return args;
+		const clean = { ...args };
+		delete clean.toolSummary;
+		if (Value.Check(schema, clean)) return clean;
+	} catch {
+		// The caller reports a schema validation failure after this helper returns.
+	}
+	return args;
+}
+
+function schemaAllowsToolSummary(
+	root: Tool["parameters"],
+	schema: unknown,
+	value: unknown,
+	seen = new Set<unknown>(),
+): boolean {
+	if (!schema || typeof schema !== "object" || seen.has(schema)) return false;
+	seen.add(schema);
+	const record = schema as Record<string, unknown>;
+	const properties = record.properties;
+	if (properties && typeof properties === "object" && !Array.isArray(properties) && Object.hasOwn(properties, "toolSummary")) {
+		return true;
+	}
+	if (record.additionalProperties === true) return true;
+	if (record.additionalProperties && typeof record.additionalProperties === "object") {
+		try {
+			if (Value.Check(record.additionalProperties as Tool["parameters"], value)) return true;
+		} catch {
+			// A malformed extension schema is rejected by the caller's original schema check.
+		}
+	}
+	if (typeof record.$ref === "string" && record.$ref.startsWith("#/")) {
+		let target: unknown = root;
+		for (const segment of record.$ref.slice(2).split("/")) {
+			const key = segment.replace(/~1/gu, "/").replace(/~0/gu, "~");
+			if (!target || typeof target !== "object") { target = undefined; break; }
+			target = (target as Record<string, unknown>)[key];
+		}
+		if (schemaAllowsToolSummary(root, target, value, seen)) return true;
+	}
+	for (const key of ["anyOf", "oneOf", "allOf"] as const) {
+		const branches = record[key];
+		if (Array.isArray(branches) && branches.some((branch) => schemaAllowsToolSummary(root, branch, value, seen))) return true;
+	}
+	return false;
 }
 
 function projectTools(tools: readonly Tool[], omissions: ToolOmission[]): BridgeTool[] {

@@ -81,7 +81,7 @@ for await (const line of rl) {
 			id,
 			result: {
 				protocolVersion: 1,
-				agentInfo: { name: "fake-gemini", version: "1.0.0" },
+				agentInfo: { name: "fake-gemini", version: process.env.FAKE_AGENT_VERSION ?? "1.0.0" },
 				authMethods: [
 					{ id: "oauth-personal", name: "Log in with Google" },
 					{ id: "api", name: "Gemini API key", _meta: { "api-key": { provider: "google" } } },
@@ -404,7 +404,34 @@ for await (const line of rl) {
 			}, Number(process.env.FAKE_RETRY_STEP_MS ?? 20));
 			continue;
 		}
+		if (scenario === "broken-history" && (text.includes("signature") || text.includes("media"))) {
+			const detail = text.includes("signature-structured")
+				? { error: { reason: "INVALID_THINKING_SIGNATURE", message: "invalid thinking block" } }
+				: text.includes("signature-token") ? "INVALID_THINKING_SIGNATURE"
+					: text.includes("media-token") ? "INLINE_MEDIA_BUDGET_EXCEEDED"
+						: text.includes("media")
+							? "mediaresolve: request inline media budget exceeded"
+							: "messages.3.content.0.thinking.signature: Field required";
+			send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Request failed", data: { details: detail } } });
+			continue;
+		}
 		if (scenario === "quota-exhausted") {
+			const quotaJson = JSON.stringify({
+				error: { code: 429, message: "Quota exceeded", status: "RESOURCE_EXHAUSTED",
+					details: [{ reason: "QUOTA_EXHAUSTED", metadata: {
+						...(text.includes("delay") ? { quotaResetDelay: "3600s" } : { quotaResetTimeStamp: "2026-11-09T01:05:00Z" }),
+					} }] },
+			});
+			if (text.includes("json-error")) {
+				send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Request failed", data: { details: `RESOURCE_EXHAUSTED\n\n${quotaJson}` } } });
+				continue;
+			}
+			if (text.includes("json")) {
+				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
+					update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `RESOURCE_EXHAUSTED\n\n${quotaJson}` } } } });
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+				continue;
+			}
 			// agy reports exhaustion as a plain reply: no usage, and `refusal` when the SDK flags it.
 			const reset = text.includes("absolute") ? " Your limit will reset on Oct 2, 2026 14:00 UTC."
 				: text.includes("no reset") ? "" : " Your limit will reset in 3 hours, 51 minutes.";

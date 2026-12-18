@@ -54,6 +54,14 @@ export class AcpSessionStore {
 		withStoreLock(this.file, () => this.write(this.read().filter((record) => record.piSessionId !== piSessionId)));
 	}
 
+	removeIfMatches(piSessionId: string, acpSessionId: string): void {
+		withStoreLock(this.file, () => {
+			const records = this.read();
+			const kept = records.filter((record) => record.piSessionId !== piSessionId || record.acpSessionId !== acpSessionId);
+			if (kept.length !== records.length) this.write(kept);
+		});
+	}
+
 	clear(): void {
 		withStoreLock(this.file, () => fs.rmSync(this.file, { force: true }));
 	}

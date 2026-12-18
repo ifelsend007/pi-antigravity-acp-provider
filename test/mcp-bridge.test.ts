@@ -50,6 +50,67 @@ describe("PiMcpBridge", () => {
 		}
 	});
 
+	it("drops display-only toolSummary unless the target schema declares it or permits it", async () => {
+		const onCall = vi.fn(async ({ arguments: args }) => ({
+			content: [{ type: "text" as const, text: JSON.stringify(args) }],
+		}));
+		const bridge = new PiMcpBridge({
+			tools: [
+				...tools,
+				{
+					name: "labeled",
+					description: "Labeled text",
+					parameters: Type.Object({ text: Type.String(), toolSummary: Type.String() }),
+				},
+				{
+					name: "open",
+					description: "Open object",
+					parameters: Type.Object({ text: Type.String() }, { additionalProperties: true }),
+				},
+				{
+					name: "composed",
+					description: "Composed schema",
+					parameters: {
+						type: "object",
+						anyOf: [
+							{ type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+							{ type: "object", properties: { text: { type: "string" }, toolSummary: { type: "string" } }, required: ["text", "toolSummary"] },
+						],
+					} as unknown as Tool["parameters"],
+				},
+			],
+			onCall,
+		});
+		const descriptor = await bridge.start();
+		if (!descriptor || !("url" in descriptor)) throw new Error("bridge did not start");
+		const headers = Object.fromEntries(descriptor.headers.map((header) => [header.name, header.value]));
+		const client = new Client({ name: "summary-test", version: "1" }, { capabilities: {} });
+		const transport = new StreamableHTTPClientTransport(new URL(descriptor.url), {
+			requestInit: { headers },
+		});
+		try {
+			await client.connect(transport as Parameters<typeof client.connect>[0]);
+			const stripped = await client.callTool({ name: "pi_echo", arguments: { text: "hello", toolSummary: "display only" } });
+			expect(stripped.isError).not.toBe(true);
+			expect(stripped.content).toEqual([{ type: "text", text: JSON.stringify({ text: "hello" }) }]);
+			const retained = await client.callTool({ name: "pi_labeled", arguments: { text: "hello", toolSummary: "declared" } });
+			expect(retained.content).toEqual([{ type: "text", text: JSON.stringify({ text: "hello", toolSummary: "declared" }) }]);
+			const open = await client.callTool({ name: "pi_open", arguments: { text: "hello", toolSummary: "permitted" } });
+			expect(open.content).toEqual([{ type: "text", text: JSON.stringify({ text: "hello", toolSummary: "permitted" }) }]);
+			const composed = await client.callTool({ name: "pi_composed", arguments: { text: "hello", toolSummary: "declared" } });
+			expect(composed.content).toEqual([{ type: "text", text: JSON.stringify({ text: "hello", toolSummary: "declared" }) }]);
+			expect(onCall.mock.calls.map(([invocation]) => invocation.arguments)).toEqual([
+				{ text: "hello" },
+				{ text: "hello", toolSummary: "declared" },
+				{ text: "hello", toolSummary: "permitted" },
+				{ text: "hello", toolSummary: "declared" },
+			]);
+		} finally {
+			await client.close();
+			await bridge.close();
+		}
+	});
+
 	it("closes promptly even with an open HTTP keep-alive socket", async () => {
 		const bridge = new PiMcpBridge({
 			tools,

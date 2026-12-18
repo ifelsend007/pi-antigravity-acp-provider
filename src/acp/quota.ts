@@ -8,17 +8,100 @@ const NOTICE = new RegExp(
 	"u",
 );
 
+const QUOTA_DURATION = /\bresets?\s+(?:in|after)\s+((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)\b/iu;
+const GO_DURATION = /^(?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+$/u;
+
 export function quotaExhaustion(text: string, now = Date.now()): { resetAt?: string } | undefined {
 	const match = NOTICE.exec(text.trim());
-	if (!match) return undefined;
-	const [, relative, month, day, year, hours, minutes] = match;
-	if (relative) {
-		let ms = 0;
-		for (const [, count, unit] of relative.matchAll(/(\d+) (day|hour|minute|second)/gu)) ms += Number(count) * UNIT_MS[unit!]!;
-		return { resetAt: new Date(now + ms).toISOString() };
+	if (match) {
+		const [, relative, month, day, year, hours, minutes] = match;
+		if (relative) return { resetAt: new Date(now + parseEnglishDuration(relative)).toISOString() };
+		if (month) return { resetAt: new Date(Date.UTC(Number(year), MONTHS.indexOf(month), Number(day), Number(hours), Number(minutes))).toISOString() };
+		return {};
 	}
-	if (month) return { resetAt: new Date(Date.UTC(Number(year), MONTHS.indexOf(month), Number(day), Number(hours), Number(minutes))).toISOString() };
-	return {};
+	const entries = embeddedQuotaEntries(text);
+	if (entries.length === 0) return undefined;
+	for (const entry of entries) {
+		const timestamp = entry.quotaResetTimeStamp;
+		if (typeof timestamp !== "string") continue;
+		const parsed = Date.parse(timestamp);
+		if (Number.isFinite(parsed)) return { resetAt: new Date(parsed).toISOString() };
+	}
+	for (const key of ["quotaResetDelay", "retryDelay"] as const) {
+		for (const entry of entries) {
+			const value = entry[key];
+			const ms = typeof value === "string" ? parseGoDuration(value) : undefined;
+			if (ms !== undefined) return { resetAt: new Date(now + ms).toISOString() };
+		}
+	}
+	const duration = QUOTA_DURATION.exec(text)?.[1];
+	const ms = duration ? parseGoDuration(duration) : undefined;
+	return ms === undefined ? {} : { resetAt: new Date(now + ms).toISOString() };
+}
+
+function embeddedQuotaEntries(text: string): Array<Record<string, unknown>> {
+	const entries: Array<Record<string, unknown>> = [];
+	const seen = new Set<object>();
+	for (let start = text.indexOf("{"); start !== -1; start = text.indexOf("{", start + 1)) {
+		const end = matchingBrace(text, start);
+		if (end === -1) continue;
+		try {
+			collectQuotaEntries(JSON.parse(text.slice(start, end + 1)), entries, seen);
+		} catch {
+			// Plain prose around a JSON quota payload is not itself JSON.
+		}
+	}
+	return entries;
+}
+
+function matchingBrace(text: string, start: number): number {
+	let depth = 0;
+	let inString = false;
+	let escaped = false;
+	for (let index = start; index < text.length; index++) {
+		const char = text[index];
+		if (inString) {
+			if (escaped) escaped = false;
+			else if (char === "\\") escaped = true;
+			else if (char === "\"") inString = false;
+			continue;
+		}
+		if (char === "\"") inString = true;
+		else if (char === "{") depth++;
+		else if (char === "}" && --depth === 0) return index;
+	}
+	return -1;
+}
+
+function collectQuotaEntries(value: unknown, entries: Array<Record<string, unknown>>, seen: Set<object>): void {
+	if (!value || typeof value !== "object" || seen.has(value)) return;
+	seen.add(value);
+	if (Array.isArray(value)) {
+		for (const item of value) collectQuotaEntries(item, entries, seen);
+		return;
+	}
+	const record = value as Record<string, unknown>;
+	if (record.reason === "QUOTA_EXHAUSTED") {
+		const metadata = record.metadata && typeof record.metadata === "object" && !Array.isArray(record.metadata)
+			? record.metadata as Record<string, unknown>
+			: {};
+		entries.push({ ...metadata, ...record });
+	}
+	for (const item of Object.values(record)) collectQuotaEntries(item, entries, seen);
+}
+
+function parseEnglishDuration(text: string): number {
+	return [...text.matchAll(/(\d+) (day|hour|minute|second)/gu)]
+		.reduce((total, [, count, unit]) => total + Number(count) * UNIT_MS[unit!]!, 0);
+}
+
+function parseGoDuration(text: string): number | undefined {
+	if (!GO_DURATION.test(text)) return undefined;
+	let total = 0;
+	for (const [, count, unit] of text.matchAll(/(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|h|m|s)/gu)) {
+		total += Number(count) * DURATION_MS[unit!]!;
+	}
+	return total;
 }
 
 /** agy retries a model-path 429 forever, logging only to stderr: no update and no reply.
@@ -36,7 +119,7 @@ const EXHAUSTED = /\bError 429, Message: .*, Status: RESOURCE_EXHAUSTED\b/u;
 // The delay is Go's time.Duration.String(), e.g. "4s", "7.262817364s", "1m2.5s"; it stays optional so a
 // format change still counts the retry.
 const RETRY = /\bEncountered retryable api error\. retrying in\b(?: ((?:\d+(?:\.\d+)?(?:h|ms|m|s|us|µs|ns))+))?/u;
-const DURATION_MS: Record<string, number> = { h: 3_600_000, m: 60_000, s: 1_000, ms: 1, us: 1e-3, "µs": 1e-3, ns: 1e-6 };
+const DURATION_MS: Record<string, number> = { h: 3_600_000, m: 60_000, s: 1_000, ms: 1, us: 1e-3, "µs": 1e-3, "μs": 1e-3, ns: 1e-6 };
 
 /** Counts 429 RESOURCE_EXHAUSTED retries from agy's stderr; only a retry that follows the
  * exact 429 error counts, so prompt text, model names and other retryable errors do not. */

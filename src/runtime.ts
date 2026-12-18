@@ -170,6 +170,51 @@ function isMissingTrajectory(error: unknown): boolean {
 	return /trajectory not found|not_found: trajectory/iu.test(message);
 }
 
+function quotaErrorFor(modelId: string, quota: { resetAt?: string }, cause?: unknown): AntigravityAcpError {
+	return new AntigravityAcpError(
+		"quota",
+		`Antigravity quota exceeded for ${modelId}.${quota.resetAt ? ` Resets at ${quota.resetAt}.` : ""}`,
+		cause === undefined ? undefined : { cause },
+	);
+}
+
+const INVALID_THINKING_SIGNATURE = /\bINVALID_THINKING_SIGNATURE\b|\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/u;
+const INLINE_MEDIA_BUDGET_EXCEEDED = /\bINLINE_MEDIA_BUDGET_EXCEEDED\b|\bmediaresolve:\s*request inline media budget exceeded\b/iu;
+
+/** Collect nested ACP/SDK error details without losing structured data or support causes. */
+function diagnosticText(error: unknown, seen = new Set<object>(), depth = 0): string {
+	if (typeof error === "string") return error;
+	if (error === undefined || error === null || typeof error !== "object") return String(error);
+	if (seen.has(error) || depth > 5) return "";
+	seen.add(error);
+	const record = error as Record<string, unknown>;
+	const parts: string[] = [];
+	if (error instanceof Error && error.message) parts.push(error.message);
+	for (const key of ["message", "code", "reason", "status", "data", "details", "error", "errors", "cause"]) {
+		if (!(key in record)) continue;
+		const value = record[key];
+		if (key === "cause" || key === "errors") {
+			const nested = Array.isArray(value) ? value : [value];
+			for (const item of nested) parts.push(diagnosticText(item, seen, depth + 1));
+		} else if (typeof value === "string" || typeof value === "number") {
+			parts.push(String(value));
+		} else if (value && typeof value === "object") {
+			try {
+				parts.push(JSON.stringify(value));
+			} catch {
+				// Cyclic structured values still have their own message/cause keys traversed below.
+			}
+		}
+	}
+	return parts.filter(Boolean).join(" ");
+}
+
+/** Native history errors that will keep rejecting every follow-up on this ACP session. */
+function isBrokenNativeHistory(error: unknown): boolean {
+	const message = diagnosticText(error);
+	return INVALID_THINKING_SIGNATURE.test(message) || INLINE_MEDIA_BUDGET_EXCEEDED.test(message);
+}
+
 /** Prefer a persistent allow so yolo stops re-asking for every bridged tool call. */
 function preferAllow(options: readonly RequestPermissionRequest["options"][number][]): RequestPermissionRequest["options"][number] | undefined {
 	return (
@@ -274,7 +319,7 @@ export class AntigravityRuntime {
 			this.assertEpoch(epoch);
 			const session = await connection.newSession(cwd, signal);
 			this.assertEpoch(epoch);
-			return sessionModels(session)?.availableModels ?? [];
+			return await connection.discoverSessionModels(session.sessionId, signal);
 		} finally {
 			await connection.close();
 		}
@@ -768,10 +813,7 @@ export class AntigravityRuntime {
 				const quota = usage.totalTokens === 0 || response.stopReason === "refusal"
 					? quotaExhaustion(activeWriter.message.content.map((block) => block.type === "text" ? block.text : "").join(""))
 					: undefined;
-				if (quota) {
-					throw new AntigravityAcpError("quota",
-						`Antigravity quota exceeded for ${binding.modelId}.${quota.resetAt ? ` Resets at ${quota.resetAt}.` : ""}`);
-				}
+				if (quota) throw quotaErrorFor(binding.modelId, quota);
 				if (binding.contextUsed !== undefined) {
 					// Pi checks input + cacheRead for silent overflow, not totalTokens. For multiple inferences,
 					// only the latest context size is known, not its cache split; metrics above keep billed totals.
@@ -804,11 +846,15 @@ export class AntigravityRuntime {
 						activeWriter.done("stop");
 				}
 			} catch (error) {
-				// A resumed trajectory can disappear server-side; rebuild instead of
-				// replaying every later turn into the same dead session.
-				if (binding.restored && isMissingTrajectory(error)) {
+				let failure: unknown = error;
+				const quota = error instanceof AntigravityAcpError && error.code === "quota"
+					? undefined
+					: quotaExhaustion(diagnosticText(error));
+				if (quota) failure = quotaErrorFor(binding.modelId, quota, error);
+				// Rebuild instead of replaying later turns into dead native history.
+				if (isBrokenNativeHistory(error) || (binding.restored && isMissingTrajectory(error))) {
 					binding.needsReconstruction = true;
-					if (binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
+					if (binding.piSessionId) this.sessionStore?.removeIfMatches(binding.piSessionId, binding.session.sessionId);
 				}
 				if ((binding.permission || binding.pendingTools.size > 0) && (binding.writer ?? writer).finished) {
 					this.commitProgress(binding, (binding.writer ?? writer).message);
@@ -816,8 +862,8 @@ export class AntigravityRuntime {
 				if (isAbort(error) || binding.abortRequested) abortTurn(binding);
 				// Evict closing connections before failing the stream can wake a retry.
 				if (isConnectionDead(binding.connection)) await this.dropBinding(key, binding);
-				binding.writer?.fail(error, isAbort(error));
-				throw error;
+				binding.writer?.fail(failure, isAbort(error));
+				throw failure;
 			} finally {
 				if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 				// ACP can time out before Pi's tool finishes; replay late results in a new prompt, not a dead continuation.
@@ -1059,7 +1105,10 @@ export class AntigravityRuntime {
 
 	private persistBinding(binding: Binding): void {
 		if (!binding.piSessionId) return;
-		if (binding.needsReconstruction) { this.sessionStore?.remove(binding.piSessionId); return; }
+		if (binding.needsReconstruction) {
+			this.sessionStore?.removeIfMatches(binding.piSessionId, binding.session.sessionId);
+			return;
+		}
 		this.sessionStore?.save({
 			piSessionId: binding.piSessionId,
 			acpSessionId: binding.session.sessionId,
@@ -1574,7 +1623,7 @@ function isConnectionDead(connection: AntigravityAcpConnection): boolean {
 }
 
 function isAbort(error: unknown): boolean {
-	return error instanceof AntigravityAcpError
-		? error.code === "aborted"
-		: error instanceof DOMException && error.name === "AbortError";
+	if (error instanceof AntigravityAcpError) return error.code === "aborted";
+	if (error instanceof DOMException && error.name === "AbortError") return true;
+	return error instanceof AggregateError && error.errors.some(isAbort);
 }
