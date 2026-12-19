@@ -16,6 +16,8 @@ const qualifiedModelRejected = scenario === "effort-selector" || scenario === "l
 const effortSelector = scenario === "effort-selector";
 const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 let model = "auto";
+// Prompts per session that carried a `quota until` request.
+const quotaPrompts = new Map();
 let mode = "default";
 let effort = "high";
 let permissionPromptId;
@@ -31,6 +33,12 @@ for await (const line of rl) {
 	if (!line.trim()) continue;
 	const message = JSON.parse(line);
 	if (!("id" in message)) {
+		if (message.method === "session/cancel") {
+			if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
+				JSON.stringify({ method: message.method, sessionId: message.params.sessionId, pid: process.pid }) + "\n");
+			if (scenario === "steer-cancel-exit") process.exit(17);
+			if (scenario === "steer-cancel-hang") continue;
+		}
 		if (message.method === "session/cancel" && hangingPromptId !== undefined) {
 			send({ jsonrpc: "2.0", id: hangingPromptId, result: { stopReason: "cancelled" } });
 			hangingPromptId = undefined;
@@ -40,14 +48,25 @@ for await (const line of rl) {
 			permissionPromptId = undefined;
 		}
 		if (message.method === "session/cancel" && bridgePromptId !== undefined) {
-			send({ jsonrpc: "2.0", id: bridgePromptId, result: { stopReason: "cancelled" } });
-			bridgePromptId = undefined;
+			const promptId = bridgePromptId;
+			if (scenario === "steer-cancel-race") {
+				// A natural response crosses the cancel. Don't release the tool or the
+				// old prompt can consume it before this completion reaches the client.
+				setTimeout(() => {
+					if (bridgePromptId !== promptId) return;
+					bridgePromptId = undefined;
+					send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+				}, 120);
+			} else {
+				bridgePromptId = undefined;
+				send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled" } });
+			}
 		}
 		continue;
 	}
 	const { id, method, params } = message;
 	if (process.env.FAKE_AGENT_LOG_FILE && method) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
-		JSON.stringify({ method, ...(method === "initialize" ? { params } : {}), ...(method === "session/new" || method === "session/load" || method === "session/resume" ? { meta: params._meta } : {}), ...(method === "session/prompt" ? { prompt: params.prompt, mode } : {}), ...(method === "session/set_mode" ? { modeId: params.modeId } : {}) }) + "\n");
+		JSON.stringify({ method, ...(method === "initialize" ? { params } : {}), ...(method === "session/new" || method === "session/load" || method === "session/resume" ? { meta: params._meta } : {}), ...(method === "session/prompt" ? { prompt: params.prompt, mode, sessionId: params.sessionId, pid: process.pid } : {}), ...(method === "session/set_mode" ? { modeId: params.modeId } : {}), ...(method === "session/new" ? { cwd: params.cwd } : {}) }) + "\n");
 	if (id === "mixed-permission" && method === undefined) {
 		resolveMixedPermission?.(message.result?.outcome?.optionId ?? message.result?.outcome?.outcome ?? "cancelled");
 		resolveMixedPermission = undefined;
@@ -56,6 +75,8 @@ for await (const line of rl) {
 		resumeAfterPermission = undefined;
 	} else if (id === "permission-1" && method === undefined) {
 		if (permissionPromptId === undefined) continue;
+		if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
+			JSON.stringify({ method: "permission/continue" }) + "\n");
 		const decision = message.result?.outcome?.outcome ?? "cancelled";
 		send({
 			jsonrpc: "2.0",
@@ -270,6 +291,31 @@ for await (const line of rl) {
 		const notify = (update) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update } });
 		// agy reports the context size after each inference; setup sends used: 0.
 		const usageUpdate = (used) => notify({ sessionUpdate: "usage_update", used, size: 1048576 });
+		// agy appends every prompt to its session, even one it answers with the quota notice.
+		// `quota until <n>` gets the notice for the first <n> such prompts across agent processes,
+		// then reports how many prompts in this session carried the request.
+		const quotaUntil = /quota until (\d+)/u.exec(text);
+		if (quotaUntil && process.env.FAKE_AGENT_LOG_FILE) {
+			quotaPrompts.set(params.sessionId, (quotaPrompts.get(params.sessionId) ?? 0) + 1);
+			const counter = `${process.env.FAKE_AGENT_LOG_FILE}.quota`;
+			const replies = Number(fs.existsSync(counter) ? fs.readFileSync(counter, "utf8") : 0) + 1;
+			fs.writeFileSync(counter, String(replies));
+			const reply = replies <= Number(quotaUntil[1])
+				? "Usage Limit Reached\n\nYou have reached your current quota for this period."
+				: `copies: ${quotaPrompts.get(params.sessionId)}`;
+			notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } });
+			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			continue;
+		}
+		// agy reports an over-long input as an ordinary end_turn reply with no usage rather than an error.
+		// `overflow reply metered` is a model answer that repeats the notice verbatim.
+		if (text === "overflow reply" || text === "overflow reply metered") {
+			notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text:
+				"The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1098935." } });
+			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn",
+				...(text.endsWith("metered") ? { usage: { inputTokens: 40, outputTokens: 30, totalTokens: 70 } } : {}) } });
+			continue;
+		}
 		if (text === "emit tool activity") {
 			notify({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Reasoning" } });
 			notify({
@@ -335,9 +381,14 @@ for await (const line of rl) {
 						send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 					}, 250);
 				});
-			void invocation.then(async (result) => {
+			const finalInvocation = text.includes("bridge sequential")
+				? invocation.then((result) => bridgePromptId === id ? invokeMcpTool(mcpServer, "second") : result)
+				: invocation;
+			void finalInvocation.then(async (result) => {
 				if (text.includes("bridge delayed")) await new Promise((resolve) => setTimeout(resolve, 500));
 				if (bridgePromptId !== id) return;
+				if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
+					JSON.stringify({ method: "bridge/continue" }) + "\n");
 				bridgePromptId = undefined;
 				if (reportUsage) usageUpdate(1800);
 				send({

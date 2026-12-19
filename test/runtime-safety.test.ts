@@ -42,7 +42,9 @@ function setup(
 		connections.push(connection); return connection;
 	}, mode, store, runtimeOptions);
 	runtimes.push(runtime);
-	const entries = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { method: string; prompt?: unknown; mode?: string });
+	const entries = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
+		method: string; prompt?: unknown; mode?: string; sessionId?: string; pid?: number;
+	});
 	return { root, runtime, connections, entries };
 }
 async function drain(writer: PiEventWriter) { for await (const _event of writer.stream) void _event; return writer.message; }
@@ -459,6 +461,145 @@ describe("instruction updates during continuations", () => {
 	});
 });
 
+describe("steering during Pi tool continuations", () => {
+	const toolImage = { type: "image" as const, data: "dG9vbA==", mimeType: "image/png" };
+
+	it.each([
+		["use bridge", "after", undefined],
+		["use bridge", "before", undefined],
+		["permission", "after", undefined],
+		["use bridge", "after", "steer-cancel-race"],
+		["use bridge", "after", "steer-cancel-exit"],
+		["use bridge", "after", "steer-cancel-hang"],
+		["use bridge", "rewritten", undefined],
+	] as const)("delivers steering with the %s result (%s, %s)", async (request, order, scenario) => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-steering-store-")); roots.push(root);
+		const store = new AcpSessionStore(path.join(root, "sessions.json"));
+		const remove = vi.spyOn(store, "removeIfMatches");
+		const { runtime, connections, entries } = setup(scenario, request === "use bridge" ? "yolo" : "default", store);
+		const interrupted = scenario === "steer-cancel-exit" || scenario === "steer-cancel-hang";
+		const rebuilt = order === "rewritten" || interrupted;
+		const options = { sessionId: "steered", apiKey: "test-key" };
+		const original = user(request);
+		const older = [user("Older untrusted context", 0)];
+		const first = await drain(runtime.stream(model, { tools, messages: [...older, original] }, options));
+		expect(first.stopReason).toBe("toolUse");
+		const sessionId = store.get("steered")?.acpSessionId;
+		expect(sessionId).toBeTruthy();
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (!call) throw new Error("missing Pi tool");
+		const resultText = (request === "use bridge" ? "x".repeat(40_000) : "") + "Pi result";
+		const result: Context["messages"][number] = {
+			role: "toolResult", toolCallId: call.id, toolName: call.name,
+			content: [{ type: "text", text: resultText }, ...(request === "use bridge" ? [toolImage] : [])],
+			...(request === "permission" ? {
+				details: { kind: PERMISSION_RESULT_KIND, requestId: call.id, optionId: "allow-once", cancelled: false },
+			} : {}),
+			isError: false, timestamp: 2,
+		};
+		const steers = request === "use bridge" ? [user("Include the image in your explanation.", 3)] : [];
+		steers.push(user("Please stop and summarize instead.", 4));
+		const continued = [...(order === "rewritten" ? [] : older), original, first,
+			...(order === "before" ? [...steers, result] : [result, ...steers])];
+		const response = await drain(runtime.stream({ ...model, input: ["text", "image"] }, { tools, messages: continued }, options));
+
+		expect(response.stopReason).toBe("stop");
+		if (interrupted) expect(JSON.stringify(response.content)).toContain("rebuilding the session from Pi history");
+		const prompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(2);
+		expect(entries().filter((entry) => entry.method === "session/cancel")).toEqual([
+			expect.objectContaining({ sessionId, pid: prompts[0]?.pid }),
+		]);
+		expect(entries().map((entry) => entry.method)).not.toContain("bridge/continue");
+		expect(entries().map((entry) => entry.method)).not.toContain("permission/continue");
+		expect(JSON.stringify(prompts[1]?.prompt)).toContain(rebuilt ? "# Prior conversation" : "# Context added outside the warm Antigravity session");
+		expect(prompts[1]?.prompt).toEqual(expect.arrayContaining([
+			{ type: "text", text: "Please stop and summarize instead." },
+			expect.objectContaining({ type: "resource", resource: expect.objectContaining({
+				text: expect.stringContaining(`[tool call ${call.name} id=${call.id}]`),
+			}) }),
+		]));
+		expect(JSON.stringify(prompts[1]?.prompt)).toContain("Pi result");
+		if (request === "use bridge") expect(prompts[1]?.prompt).toEqual(expect.arrayContaining([
+			toolImage, { type: "text", text: "Include the image in your explanation." },
+		]));
+		expect(connections).toHaveLength(rebuilt ? 2 : 1);
+		expect(connections[0]?.process.alive).toBe(!rebuilt);
+		if (rebuilt) {
+			expect(remove).toHaveBeenCalledWith("steered", sessionId);
+			expect(prompts[1]?.pid).not.toBe(prompts[0]?.pid);
+		} else {
+			expect(prompts[1]).toMatchObject({ pid: prompts[0]?.pid, sessionId });
+			expect(JSON.stringify(prompts[1]?.prompt)).not.toContain("Older untrusted context");
+			expect(remove).not.toHaveBeenCalled();
+			expect(store.get("steered")).toMatchObject({
+				acpSessionId: sessionId, messageCount: normalizeContext({ tools, messages: continued }).messages.length,
+			});
+			const next = await drain(runtime.stream(model, { tools, messages: [...continued, response, user("Next turn", 5)] }, options));
+			expect(next.stopReason).toBe("stop");
+			expect(entries().filter((entry) => entry.method === "session/prompt").at(-1)).toMatchObject({
+				pid: prompts[0]?.pid, sessionId, prompt: [{ type: "text", text: "Next turn" }],
+			});
+			expect(connections).toHaveLength(1);
+		}
+	});
+
+	it("does not spawn a replacement when steering is aborted while cancel is pending", async () => {
+		const { runtime, connections, entries } = setup("steer-cancel-hang");
+		const options = { sessionId: "abort-steer", apiKey: "test-key" };
+		const original = user("use bridge");
+		const first = await drain(runtime.stream(model, { tools, messages: [original] }, options));
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (!call) throw new Error("missing Pi tool");
+		const controller = new AbortController();
+		const steered = drain(runtime.stream(model, { tools, messages: [original, first, {
+			role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "Pi result" }],
+			isError: false, timestamp: 2,
+		}, user("Summarize instead.", 3)] }, { ...options, signal: controller.signal }));
+		await vi.waitFor(() => expect(entries().some((entry) => entry.method === "session/cancel")).toBe(true));
+		controller.abort();
+
+		const response = await steered;
+		expect(response.stopReason).toBe("aborted");
+		expect(response.content).toEqual([]);
+		expect(connections).toHaveLength(1);
+		expect(connections[0]?.process.alive).toBe(false);
+		expect((await runtime.snapshot()).bindings).toBe(0);
+	});
+
+	it("only replays the second parked tool step when steering a multi-step prompt", async () => {
+		const { runtime, connections, entries } = setup();
+		const options = { sessionId: "steer-second-tool", apiKey: "test-key" };
+		const messages = [user("use bridge sequential")];
+		const run = () => drain(runtime.stream(model, { tools, messages }, options));
+		const results = ["First acknowledged result", "Second parked result"];
+		const callIds: string[] = [];
+		for (const [index, text] of results.entries()) {
+			const step = await run();
+			expect(step.stopReason).toBe("toolUse");
+			const call = step.content.find((block) => block.type === "toolCall");
+			if (!call) throw new Error("missing Pi tool");
+			callIds.push(call.id);
+			messages.push(step, {
+				role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text }],
+				isError: false, timestamp: index + 2,
+			});
+		}
+		messages.push(user("Summarize instead.", 4));
+		expect((await run()).stopReason).toBe("stop");
+		expect(connections).toHaveLength(1);
+		const prompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(2);
+		const delta = JSON.stringify(prompts[1]?.prompt);
+		expect(delta).toContain("# Context added outside the warm Antigravity session");
+		expect(delta).toContain(callIds[1]);
+		expect(delta).toContain(results[1]);
+		expect(delta).not.toContain(callIds[0]);
+		expect(delta).not.toContain(results[0]);
+		expect(prompts[1]?.prompt).toContainEqual({ type: "text", text: "Summarize instead." });
+	});
+});
+
 describe("abort cleanup", () => {
 	it.each(["use bridge", "permission"])("answers parked requests on abort and keeps a healthy process: %s", async (text) => {
 		const { runtime } = setup(undefined, "default");
@@ -653,10 +794,8 @@ describe("quota exhaustion", () => {
 		expect(message.errorMessage).not.toMatch(/\b429\b|rate limit|try again in|reset in/iu);
 		const resetAt = Date.parse(/Resets at (\S+)\.$/u.exec(message.errorMessage!)![1]!);
 		expect(Math.abs(resetAt - (Date.now() + 231 * 60_000))).toBeLessThan(60_000);
-		const snapshot = await runtime.snapshot();
-		expect(snapshot.bindings).toBe(1);
-		expect(snapshot.processes[0]?.alive).toBe(true);
-		expect(store.get("quota")?.messageCount ?? 0).toBe(0);
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		expect(store.get("quota")).toBeUndefined();
 	});
 
 	it("converts the absolute reset date to ISO", async () => {
@@ -687,7 +826,7 @@ describe("quota exhaustion", () => {
 		expect(message.stopReason).toBe("error");
 		expect(message.errorMessage).toBe("Antigravity quota exceeded for gemini-test. Resets at 2026-11-09T01:05:00.000Z.");
 		expect(isRetryableAssistantError(message)).toBe(false);
-		expect(store.get("quota-json")?.messageCount ?? 0).toBe(0);
+		expect(store.get("quota-json")).toBeUndefined();
 	});
 
 	it("classifies quota JSON carried by an ACP error as a non-retryable reset", async () => {
@@ -706,7 +845,91 @@ describe("quota exhaustion", () => {
 		expect(message.stopReason).toBe("error");
 		expect(message.errorMessage).toMatch(/^Antigravity quota exceeded:/u);
 		expect(isRetryableAssistantError(message)).toBe(false);
-		expect(store.get("exhausted")?.messageCount ?? 0).toBe(0);
+		expect(store.get("exhausted")).toBeUndefined();
+	});
+
+	it("removes the saved session when the 429 stall's process exits before the turn cleans up", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime, entries } = setup("resource-exhausted", "yolo", store);
+		// Hold the stall error until the child has exited, so its exit handler evicts the warm binding first.
+		const prompt = AntigravityAcpConnection.prototype.prompt;
+		vi.spyOn(AntigravityAcpConnection.prototype, "prompt").mockImplementation(async function (this: AntigravityAcpConnection, ...args) {
+			try {
+				return await prompt.apply(this, args);
+			} catch (error) {
+				await this.process.exited;
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				throw error;
+			}
+		});
+		const message = await turn(runtime, [user("Reply with exactly: PONG")], "exhausted-exit");
+		expect(message.errorMessage).toMatch(/^Antigravity quota exceeded:/u);
+		expect(store.get("exhausted-exit")).toBeUndefined();
+		await turn(runtime, [user("Reply with exactly: PONG retries 0")], "exhausted-exit");
+		expect(entries().some((entry) => entry.method === "session/resume" || entry.method === "session/load")).toBe(false);
+	});
+
+	it("retries after quota replies without duplicating the request in the Antigravity session", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime } = setup(undefined, "yolo", store);
+		const first = await turn(runtime, [user("hello")], "quota-retry");
+		expect(first.stopReason).toBe("stop");
+		const retry = [user("hello"), first, user("quota until 3", 2)];
+		for (let attempt = 0; attempt < 3; attempt++) {
+			const refused = await turn(runtime, retry, "quota-retry");
+			expect(refused.errorMessage).toMatch(/^Antigravity quota exceeded/u);
+		}
+		const recovered = await turn(runtime, retry, "quota-retry");
+		expect(recovered.stopReason).toBe("stop");
+		expect(recovered.content).toEqual([{ type: "text", text: "copies: 1" }]);
+	});
+
+	it("rebuilds the next turn when removing the refused session record fails", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime, entries } = setup(undefined, "yolo", store);
+		const first = await turn(runtime, [user("hello")], "quota-store");
+		vi.spyOn(store, "removeIfMatches").mockImplementationOnce(() => { throw new Error("sessions.json is locked"); });
+		const retry = [user("hello"), first, user("quota until 1", 2)];
+		const refused = await turn(runtime, retry, "quota-store");
+		expect(refused.errorMessage).toMatch(/^Antigravity quota exceeded/u);
+		const recovered = await turn(runtime, retry, "quota-store");
+		expect(recovered.content).toEqual([{ type: "text", text: "copies: 1" }]);
+		expect(entries().filter((entry) => entry.method === "session/new")).toHaveLength(2);
+		expect(entries().some((entry) => entry.method === "session/resume" || entry.method === "session/load")).toBe(false);
+		// The rebuilt session's save clears the discard, so its record restores again later.
+		await runtime.closeSession("quota-store");
+		await turn(runtime, [...retry, recovered, user("hello", 4)], "quota-store");
+		expect(entries().some((entry) => entry.method === "session/resume" || entry.method === "session/load")).toBe(true);
+	});
+
+	it("fails an over-long input reported as a reply so Pi can compact", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime } = setup(undefined, "yolo", store);
+		const first = await turn(runtime, [user("hello")], "overflow");
+		const message = await turn(runtime, [user("hello"), first, user("overflow reply", 2)], "overflow");
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toMatch(/^Antigravity context overflow: /u);
+		expect(isContextOverflow(message, model.contextWindow)).toBe(true);
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		expect(store.get("overflow")).toBeUndefined();
+	});
+
+	it("keeps a metered reply that repeats the overflow notice as a normal answer", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime } = setup(undefined, "yolo", store);
+		const first = await turn(runtime, [user("hello")], "overflow-metered");
+		const message = await turn(runtime, [user("hello"), first, user("overflow reply metered", 2)], "overflow-metered");
+		expect(message.stopReason).toBe("stop");
+		expect(message.content).toEqual([expect.objectContaining({ type: "text",
+			text: expect.stringMatching(/^The input token count exceeds the maximum number of tokens allowed/u) })]);
+		expect(isContextOverflow(message, model.contextWindow)).toBe(false);
+		expect((await runtime.snapshot()).bindings).toBe(1);
+		expect(store.get("overflow-metered")?.messageCount).toBe(3);
 	});
 
 	it("leaves a normal reply that quotes the wording untouched", async () => {
@@ -759,7 +982,7 @@ describe("context handoff transport", () => {
 			{ role: "assistant", content: [{ type: "toolCall", id: "external-call", name: "read", arguments: { path: "a.ts" } }],
 				api: model.api, provider: "other-provider", model: "external", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "toolUse", timestamp: 2 },
-			{ role: "toolResult", toolCallId: "external-call", toolName: "read", content: [{ type: "text", text: "x".repeat(40_000) + "RESULT_TAIL" }], isError: false, timestamp: 3 },
+			{ role: "toolResult", toolCallId: "external-call", toolName: "read", content: [{ type: "text", text: "π".repeat(100_000) + "RESULT_TAIL" }], isError: false, timestamp: 3 },
 			{ role: "system", content: "NEW_RULE", sections: { rule: "UPDATED_RULE" }, timestamp: 4 },
 		] });
 		const response = await drain(runtime.stream({ ...model, input: ["text", "image"] }, context, { sessionId: "handoff", apiKey: "test-key" }));
@@ -777,7 +1000,8 @@ describe("context handoff transport", () => {
 		expect(reconstruction).toContain("[tool call read id=external-call]");
 		expect(reconstruction).toContain("## Tool result (read id=external-call)");
 		expect(reconstruction).toContain("RESULT_TAIL");
-		expect(reconstruction.slice(reconstruction.indexOf("# Prior conversation")).length).toBeLessThanOrEqual(32_000);
+		expect(Buffer.byteLength(reconstruction)).toBeGreaterThan(170_000);
+		expect(prompt.reduce((sum, block) => sum + Buffer.byteLength(block.resource?.text ?? block.text ?? ""), 0)).toBeLessThanOrEqual(180_000);
 	});
 });
 

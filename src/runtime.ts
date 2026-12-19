@@ -28,7 +28,7 @@ import {
 import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.js";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
 import { permissionModeOf, resolveSessionMode } from "./acp/mode-map.js";
-import { quotaExhaustion } from "./acp/quota.js";
+import { contextOverflow, quotaExhaustion } from "./acp/quota.js";
 import { AcpSessionStore, sessionMatchesTransport } from "./acp/session-store.js";
 import { sessionModels, sessionModes, type AcpModelInfo, type AcpNewSessionResponse, type SessionState } from "./acp/session-state.js";
 import { parseUsageQuota, type AntigravityQuotaSnapshot } from "./acp/usage-quota.js";
@@ -104,7 +104,11 @@ interface Binding {
 	mcpBridged: boolean;
 	toolFingerprint: string;
 	omittedTools: ToolOmission[];
-	turnCompletion: Promise<void> | undefined;
+	turnCompletion: Promise<"returned" | "failed"> | undefined;
+	steering?: Promise<"warm" | "rebuild" | "interrupted"> | undefined;
+	// A forced steering close rejects the prompt before the child exits; do not wake
+	// the dying agent with parked replies that it could still act on.
+	discardParkedReplies?: boolean;
 	abortRequested: boolean;
 	piSessionId: string | undefined;
 	restored: boolean;
@@ -235,6 +239,9 @@ export class AntigravityRuntime {
 	private readonly busyKeys = new Map<string, number>();
 	private readonly activeConnections = new Set<AntigravityAcpConnection>();
 	private readonly queues = new Map<string, Promise<void>>();
+	private readonly sessionCwds = new Map<string, string>();
+	// Pi sessions whose saved record should have been removed but the store failed; never restore them.
+	private readonly discardedSessions = new Set<string>();
 	private modeChanges = Promise.resolve();
 	private evictionQueue: Promise<void> = Promise.resolve();
 	private idleCleanupTimer: ReturnType<typeof setInterval> | undefined;
@@ -585,11 +592,17 @@ export class AntigravityRuntime {
 		return this.closePromise ??= this.closeBindings();
 	}
 
+	/** Sets the working directory for a Pi session's future ACP session; unset sessions use process.cwd(). */
+	setSessionCwd(piSessionId: string, cwd: string): void {
+		this.sessionCwds.set(piSessionId, cwd);
+	}
+
 	/** Closes one Pi session's binding but keeps its saved record so a later turn can resume it. */
 	async closeSession(piSessionId: string): Promise<void> {
 		const key = `sid:${piSessionId}`;
 		this.bumpSessionEpoch(key);
 		this.queues.delete(key);
+		this.sessionCwds.delete(piSessionId);
 		const binding = await this.bindings.get(key)?.catch(() => undefined);
 		if (!binding) return;
 		const completion = binding.turnCompletion;
@@ -672,7 +685,22 @@ export class AntigravityRuntime {
 				if (binding.permission) cancelPermission(binding);
 				if (binding.pendingTools.size > 0) cancelPiTools(binding, "Antigravity turn ended before Pi returned the tool result");
 			}
-			if (binding.permission || binding.pendingTools.size > 0) {
+			let replayFrom: number | undefined;
+			const completion = binding.turnCompletion;
+			const parked = completion !== undefined && (binding.permission !== undefined || binding.pendingTools.size > 0);
+			const parkedStart = parked ? parkedContextStart(binding, context.messages) : undefined;
+			if (parked && (binding.steering || !parkedStart ||
+				context.messages.slice(parkedStart.index).some((message) => message.role === "user"))) {
+				replayFrom = parkedStart?.index;
+				const compatible = parkedStart?.matchesPrefix === true && !binding.needsReconstruction &&
+					binding.instructionsFingerprint === instructionFingerprint(context);
+				const outcome = await this.cancelForSteering(binding, completion, compatible);
+				this.assertSessionEpoch(key, epoch, sessionEpoch);
+				if (options.signal?.aborted) throw abortError();
+				if (outcome === "interrupted") {
+					writer.thinking("Antigravity did not finish cancelling the previous prompt cleanly; rebuilding the session from Pi history.");
+				}
+			} else if (parked) {
 				const permission = binding.permission;
 				const permissionResult = permission ? findPermissionResult(context, permission.id) : undefined;
 				const results = [...binding.pendingTools.values()].map((pending) => ({
@@ -728,7 +756,8 @@ export class AntigravityRuntime {
 			this.queues.set(key, queue);
 			await previous;
 
-			let completeTurn: (() => void) | undefined;
+			let completeTurn: ((outcome: "returned" | "failed") => void) | undefined;
+			let promptReturned = false;
 			let onTurnAbort: (() => void) | undefined;
 			try {
 				await this.modeChanges;
@@ -771,7 +800,7 @@ export class AntigravityRuntime {
 					unseenStart += 1;
 				}
 				const parts = adaptPromptToCapabilities(
-					buildPromptParts(context, fresh, unseenStart),
+					buildPromptParts(context, fresh, unseenStart, replayFrom),
 					binding.initialize,
 				);
 				await this.modeChanges;
@@ -790,13 +819,13 @@ export class AntigravityRuntime {
 				binding.pendingContextFingerprint = messagesFingerprint(context.messages);
 				binding.contextUsed = undefined;
 				binding.inferences = 0;
-				binding.turnCompletion = new Promise<void>((resolve) => {
+				binding.turnCompletion = new Promise<"returned" | "failed">((resolve) => {
 					completeTurn = resolve;
 				});
 				this.touchBinding(binding);
 				if (options.signal) {
 					const promptBinding = binding;
-					onTurnAbort = () => abortTurn(promptBinding);
+					onTurnAbort = () => { if (!promptBinding.steering) abortTurn(promptBinding); };
 					options.signal.addEventListener("abort", onTurnAbort, { once: true });
 					if (options.signal.aborted) onTurnAbort();
 				}
@@ -804,16 +833,21 @@ export class AntigravityRuntime {
 					{ sessionId: binding.session.sessionId, prompt: parts.prompt },
 					options.signal,
 				);
+				promptReturned = true;
+				if (binding.steering) return;
 				if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 				const activeWriter = binding.writer ?? writer;
 				if (binding.abortRequested) throw abortError();
 				const usage = usageFromPrompt(response, model);
 				this.metrics.record(response, usage);
-				// agy reports exhaustion as an ordinary reply; fail it before the turn is persisted.
-				const quota = usage.totalTokens === 0 || response.stopReason === "refusal"
-					? quotaExhaustion(activeWriter.message.content.map((block) => block.type === "text" ? block.text : "").join(""))
-					: undefined;
+				// agy reports exhaustion and overflow as ordinary replies; fail them before the turn is persisted.
+				const reply = activeWriter.message.content.map((block) => block.type === "text" ? block.text : "").join("");
+				// Only a reply with no inference usage, or a refusal, can be the server's notice rather than a model answer.
+				const rejected = usage.totalTokens === 0 || response.stopReason === "refusal";
+				const quota = rejected ? quotaExhaustion(reply) : undefined;
 				if (quota) throw quotaErrorFor(binding.modelId, quota);
+				const overflow = rejected ? contextOverflow(reply) : undefined;
+				if (overflow) throw new AntigravityAcpError("overflow", overflow);
 				if (binding.contextUsed !== undefined) {
 					// Pi checks input + cacheRead for silent overflow, not totalTokens. For multiple inferences,
 					// only the latest context size is known, not its cache split; metrics above keep billed totals.
@@ -846,6 +880,7 @@ export class AntigravityRuntime {
 						activeWriter.done("stop");
 				}
 			} catch (error) {
+				if (binding.steering) return; // The steering caller owns cancellation and recovery.
 				let failure: unknown = error;
 				const quota = error instanceof AntigravityAcpError && error.code === "quota"
 					? undefined
@@ -860,28 +895,78 @@ export class AntigravityRuntime {
 					this.commitProgress(binding, (binding.writer ?? writer).message);
 				}
 				if (isAbort(error) || binding.abortRequested) abortTurn(binding);
+				const refused = failure instanceof AntigravityAcpError && (failure.code === "quota" || failure.code === "overflow");
 				// Evict closing connections before failing the stream can wake a retry.
-				if (isConnectionDead(binding.connection)) await this.dropBinding(key, binding);
+				if (!refused && isConnectionDead(binding.connection)) await this.dropBinding(key, binding);
 				binding.writer?.fail(failure, isAbort(error));
+				// agy keeps a refused prompt in its session while Pi does not count it as seen, so a retry on that
+				// session would append the unseen tail again; rebuild the next turn from Pi history instead.
+				// Closing first would fail the stream with a generic error. A retry waits for this turn's queue.
+				if (refused) await this.dropBinding(key, binding, true);
 				throw failure;
 			} finally {
 				if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 				// ACP can time out before Pi's tool finishes; replay late results in a new prompt, not a dead continuation.
-				cancelPermission(binding);
-				cancelPiTools(binding, "Antigravity prompt ended before Pi returned the tool result");
-				completeTurn?.();
+				if (!binding.discardParkedReplies) {
+					cancelPermission(binding);
+					cancelPiTools(binding, "Antigravity prompt ended before Pi returned the tool result");
+				}
 				binding.turnCompletion = undefined;
 				binding.abortRequested = false;
 				binding.writer = undefined;
 				this.touchBinding(binding);
+				const steering = binding.steering;
+				completeTurn?.(promptReturned ? "returned" : "failed");
+				// Finalize the old cursor or discard the session before dequeuing another prompt.
+				if (steering) await steering.catch(() => undefined);
 				release();
 				if (this.queues.get(key) === queue) this.queues.delete(key);
-				if (!persistent) await this.dropBinding(key, binding);
+				if (!persistent && !steering) await this.dropBinding(key, binding);
 				else if (this.bindings.size > this.maxBindings) void this.evictForCapacity();
 			}
 		} finally {
 			this.releaseBusyKey(key);
 		}
+	}
+
+	private cancelForSteering(
+		binding: Binding,
+		completion: NonNullable<Binding["turnCompletion"]>,
+		compatible: boolean,
+	): NonNullable<Binding["steering"]> {
+		return binding.steering ??= (async () => {
+			// Keep the tool/permission replies parked until the prompt settles. Even returning
+			// a synthetic tool error sooner could let the old prompt run without the steer.
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			let settled: "returned" | "failed";
+			try {
+				settled = await Promise.race([
+					binding.connection.cancel(binding.session.sessionId).then(() => completion, () => "failed" as const),
+					new Promise<"failed">((resolve) => {
+						timer = setTimeout(() => resolve("failed"), 1_500);
+						timer.unref();
+					}),
+				]);
+			} finally {
+				clearTimeout(timer);
+			}
+			if (settled === "failed" || isConnectionDead(binding.connection)) {
+				// Close first so unresponsive agents cannot act on any parked replies.
+				binding.discardParkedReplies = true;
+				await binding.connection.close();
+				await completion;
+				await this.dropBinding(binding.key, binding, true);
+				return "interrupted";
+			}
+			if (!compatible) {
+				await this.dropBinding(binding.key, binding, true);
+				return "rebuild";
+			}
+			// Count only the input acknowledged by the old prompt. The Pi tool boundary
+			// (including tool call IDs), real results and steer are still unseen.
+			this.commitProgress(binding);
+			return "warm";
+		})().finally(() => { binding.steering = undefined; });
 	}
 
 	private async awaitContinuation(binding: Binding, signal?: AbortSignal): Promise<void> {
@@ -970,7 +1055,8 @@ export class AntigravityRuntime {
 		entryPromise: Promise<Binding>,
 		signal?: AbortSignal,
 	): Promise<Binding> {
-		const cwd = process.cwd();
+		const piSessionId = key.startsWith("sid:") ? key.slice(4) : undefined;
+		const cwd = (piSessionId ? this.sessionCwds.get(piSessionId) : undefined) ?? process.cwd();
 		let binding: Binding | undefined;
 		let bridge: PiMcpBridge | undefined;
 		const epoch = this.bindingEpoch;
@@ -1001,8 +1087,7 @@ export class AntigravityRuntime {
 				mcpServer = await bridge.start();
 			}
 			const mcpServers = mcpServer ? [mcpServer] : [];
-			const piSessionId = key.startsWith("sid:") ? key.slice(4) : undefined;
-			const saved = piSessionId ? this.sessionStore?.get(piSessionId) : undefined;
+			const saved = piSessionId && !this.discardedSessions.has(piSessionId) ? this.sessionStore?.get(piSessionId) : undefined;
 			let session: AcpNewSessionResponse | undefined;
 			let restored = false;
 			// Session ids belong to one runtime: a server trajectory is unknown to the CLI.
@@ -1122,6 +1207,8 @@ export class AntigravityRuntime {
 			transport: this.transport,
 			lastActive: Date.now(),
 		});
+		// The save replaced any record the store failed to remove.
+		this.discardedSessions.delete(binding.piSessionId);
 	}
 
 	private requestPiTool(
@@ -1226,11 +1313,19 @@ export class AntigravityRuntime {
 		const entryPromise = this.bindingPromises.get(binding);
 		const current = this.bindings.get(key);
 		if (current && (entryPromise ? entryPromise === current : (await current.catch(() => undefined)) === binding && this.bindings.get(key) === current)) {
-			if (removeSaved && binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
 			this.bindings.delete(key);
 		}
 		cancelPermission(binding);
 		cancelPiTools(binding, "Antigravity session closed before Pi returned the tool result");
+		// The process exit handler may already have evicted the binding, so match the record by its ACP session,
+		// which also spares a newer binding's record.
+		if (removeSaved && binding.piSessionId) {
+			try {
+				this.sessionStore?.removeIfMatches(binding.piSessionId, binding.session.sessionId);
+			} catch {
+				this.discardedSessions.add(binding.piSessionId);
+			}
+		}
 		await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
 	}
 
@@ -1453,6 +1548,20 @@ function findPermissionResult(context: Context, requestId: string): PermissionTo
 			requestId,
 			cancelled: true,
 		};
+	}
+	return undefined;
+}
+
+function parkedContextStart(binding: Binding, messages: Context["messages"]): { index: number; matchesPrefix: boolean } | undefined {
+	const start = binding.pendingContextCount;
+	if (messagesFingerprint(messages.slice(0, start)) === binding.pendingContextFingerprint) return { index: start, matchesPrefix: true };
+	// A system checkpoint or compaction can change the prefix without removing
+	// the assistant message that exposed the parked tool or permission.
+	if (!binding.writer) return undefined;
+	const expected = messageFingerprint(binding.writer.message);
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		if (message?.role === "assistant" && messageFingerprint(message) === expected) return { index, matchesPrefix: false };
 	}
 	return undefined;
 }

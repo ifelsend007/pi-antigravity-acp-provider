@@ -420,6 +420,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		runtime.setSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
 		void announceCliUpdate(ctx);
 		if (loadConfig().runtimeUpdates !== "notify") return;
 		try {
